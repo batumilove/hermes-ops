@@ -154,3 +154,28 @@ old unfinished debt. Caller errors and cancellations alert even if the proxy is
 unreachable. Opaque request IDs join caller and proxy attempts; an unmatched
 success remains explicitly unmatched rather than being classified as an outage.
 A missing store or truncated window cannot establish idle or complete coverage.
+
+### Historical proxy-terminal acknowledgments
+
+On runtimes that support exact ACK isolation, `unknown_acknowledged` counts
+historical UNKNOWNs with a matching operator-approved record;
+`unknown_unacknowledged` counts the remaining historical UNKNOWNs. These are
+evidence-gap counts, not success or recovery counts. An ACK only affects
+alerting for its own historical UNKNOWN. An unrelated, positively attributed
+caller error or cancellation still alerts, and can appear beside the ACK counts.
+An ACK does not acknowledge the unrelated alert.
+
+ACKs are disabled by default. The optional `HONCHO_MONITOR_ACK_FILE` must be a
+private, operator-approved exact record, not an age rule, wildcard, or blanket
+mute. The monitor requires an exact receipt identity and a complete lookup for
+that request; an explicit null purpose matches only a null purpose. Missing,
+invalid, or mismatched records and incomplete lookups leave the affected UNKNOWN
+unacknowledged. A fault on the same request or a caller failure that cannot be
+attributed to an exact request also prevents applying the ACK. Keep incident
+records and their evidence out of the repository.
+
+The proxy terminal outcome remains UNKNOWN. An ACK is not proof that the
+request succeeded, failed, is still running, or recovered. It does not repair
+receipts or authorize replay, backfill, or any other recovery action. Check the
+installed revision before relying on this behavior; documentation publication
+does not install or activate it.
