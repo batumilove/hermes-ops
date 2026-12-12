@@ -37,16 +37,16 @@ def test_immutable_only_is_typed_opt_in_and_only_gates_mutable_promotion():
 
 
 @pytest.mark.parametrize('sha,context,repo,ref,branch,accepted', [
-    ('a'*40, 'a'*40, 'batumilove/hermes-agent', 'refs/heads/batumi/live', 'batumi/live', True),
+    ('a'*40, 'a'*40, 'batumilove/hermes-agent', 'refs/heads/main', 'main', True),
     ('a'*40, 'a'*40, 'batumilove/hermes-agent', 'refs/heads/rebuild/batumi-live', 'rebuild/batumi-live', True),
-    ('a'*40, 'b'*40, 'batumilove/hermes-agent', 'refs/heads/batumi/live', 'batumi/live', False),
-    ('a'*40, 'a'*40, 'attacker/fork', 'refs/heads/batumi/live', 'batumi/live', False),
-    ('a'*40, 'a'*40, 'batumilove/hermes-agent', 'refs/tags/batumi/live', 'batumi/live', False),
-    ('a'*40, 'a'*40, 'batumilove/hermes-agent', 'refs/heads/topic', 'batumi/live', False),
-    ('a'*40, 'a'*40, 'batumilove/hermes-agent', 'refs/heads/batumi/live', 'rebuild/batumi-live', False),
-    ('', '', 'batumilove/hermes-agent', 'refs/heads/batumi/live', 'batumi/live', False),
-    ('A'*40, 'A'*40, 'batumilove/hermes-agent', 'refs/heads/batumi/live', 'batumi/live', False),
-    ('a'*40+'\n', 'a'*40+'\n', 'batumilove/hermes-agent', 'refs/heads/batumi/live', 'batumi/live', False),
+    ('a'*40, 'b'*40, 'batumilove/hermes-agent', 'refs/heads/main', 'main', False),
+    ('a'*40, 'a'*40, 'attacker/fork', 'refs/heads/main', 'main', False),
+    ('a'*40, 'a'*40, 'batumilove/hermes-agent', 'refs/tags/main', 'main', False),
+    ('a'*40, 'a'*40, 'batumilove/hermes-agent', 'refs/heads/topic', 'main', False),
+    ('a'*40, 'a'*40, 'batumilove/hermes-agent', 'refs/heads/main', 'rebuild/batumi-live', False),
+    ('', '', 'batumilove/hermes-agent', 'refs/heads/main', 'main', False),
+    ('A'*40, 'A'*40, 'batumilove/hermes-agent', 'refs/heads/main', 'main', False),
+    ('a'*40+'\n', 'a'*40+'\n', 'batumilove/hermes-agent', 'refs/heads/main', 'main', False),
 ])
 def test_actual_caller_binding_shell(sha, context, repo, ref, branch, accepted):
     step = named('wait-for-required-ci', 'Bind protected caller source')
@@ -62,7 +62,7 @@ def test_unprotected_caller_is_rejected(protected):
     step = named('wait-for-required-ci', 'Bind protected caller source')
     env = dict(os.environ, EXPECTED_SHA='a'*40, GITHUB_SHA='a'*40,
                GITHUB_REPOSITORY='batumilove/hermes-agent',
-               GITHUB_REF='refs/heads/batumi/live', source_branch='batumi/live',
+               GITHUB_REF='refs/heads/main', source_branch='main',
                GITHUB_REF_PROTECTED=protected)
     assert subprocess.run(['bash', '-c', step['run']], env=env, capture_output=True).returncode != 0
 

@@ -49,7 +49,7 @@ jobs:
       inputs.activation_ack == 'enabled' &&
       github.repository == 'batumilove/hermes-agent' &&
       (
-        (inputs.deployment_lane == 'live' && github.ref == 'refs/heads/batumi/live') ||
+        (inputs.deployment_lane == 'live' && github.ref == 'refs/heads/main') ||
         (inputs.deployment_lane == 'candidate' && github.ref == 'refs/heads/rebuild/batumi-live')
       ) &&
       github.sha == inputs.expected_source_sha

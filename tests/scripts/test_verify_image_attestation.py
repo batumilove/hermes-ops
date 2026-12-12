@@ -12,7 +12,7 @@ SCRIPT = REPO / "scripts" / "deploy" / "verify_image_attestation.py"
 DIGEST = "sha256:" + "a" * 64
 SOURCE_SHA = "b" * 40
 REPOSITORY = "ghcr.io/batumilove/hermes-agent-deploy"
-SOURCE_URI = "git+https://github.com/batumilove/hermes-agent@refs/heads/batumi/live"
+SOURCE_URI = "git+https://github.com/batumilove/hermes-agent@refs/heads/main"
 
 
 def _module() -> ModuleType:
