@@ -8,7 +8,7 @@ from pathlib import Path
 
 
 POLICIES = {
-    "live": ("batumi/live", "shadow / shadow"),
+    "live": ("main", "shadow / shadow"),
     "candidate": ("rebuild/batumi-live", "shadow / shadow"),
 }
 
