@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from typing import Any, Mapping, Protocol
@@ -270,6 +270,7 @@ class Manifest:
         controller_path: Path,
         now: datetime | None = None,
         manifest_sha256: str | None = None,
+        recovery_only: bool = False,
     ) -> Manifest:
         if raw.get("schema") != SCHEMA:
             raise ValueError(f"schema must be {SCHEMA}")
@@ -306,7 +307,7 @@ class Manifest:
         approved_at = _parse_datetime(authorization.get("approved_at"), "authorization.approved_at")
         expires_at = _parse_datetime(authorization.get("expires_at"), "authorization.expires_at")
         current = (now or datetime.now(UTC)).astimezone(UTC)
-        if expires_at <= current:
+        if expires_at <= current and not recovery_only:
             raise ValueError("authorization expired")
         scope_raw = authorization.get("scope")
         if not isinstance(scope_raw, list) or not all(isinstance(item, str) for item in scope_raw):
@@ -502,16 +503,18 @@ class BoundedRestartController:
         allow_start: bool,
     ) -> ServiceIdentity:
         deadline = self.ops.monotonic() + self.manifest.replacement_wait_seconds
-        started_explicitly = False
         current = self.ops.service_identity(self.manifest)
         while not self._is_replacement(old, current) and self.ops.monotonic() < deadline:
             self.ops.sleep(1)
             current = self.ops.service_identity(self.manifest)
         if not self._is_replacement(old, current) and allow_start:
-            started_explicitly = True
-            result["explicit_start_issued"] = True
+            self._assert_authorized()
+            result["explicit_start_pending"] = True
             self._write(result)
+            self._assert_authorized()
             self.ops.start(self.manifest)
+            result.update(explicit_start_pending=False, explicit_start_issued=True)
+            self._write(result)
             deadline = self.ops.monotonic() + self.manifest.replacement_wait_seconds
             current = self.ops.service_identity(self.manifest)
             while not self._is_replacement(old, current) and self.ops.monotonic() < deadline:
@@ -522,13 +525,12 @@ class BoundedRestartController:
             self._write(result)
             raise ControllerFailed("replacement gateway generation not observed")
         result["new_service"] = current.to_mapping()
-        expected_n_restarts = old.n_restarts
-        if (
-            result.get("restart_mode") == "FORCED"
-            and not (started_explicitly or result.get("explicit_start_issued") is True)
-        ):
-            expected_n_restarts += 1
-        if current.n_restarts != expected_n_restarts:
+        expected_counts = {old.n_restarts}
+        if result.get("restart_mode") == "FORCED" and result.get("explicit_start_issued") is not True:
+            expected_counts = {old.n_restarts + 1}
+            if result.get("explicit_start_pending") is True:
+                expected_counts.add(old.n_restarts)
+        if current.n_restarts not in expected_counts:
             result.update(
                 state="RESTART_COUNT_FAILED",
                 restart_count="FAIL",
@@ -536,6 +538,12 @@ class BoundedRestartController:
             )
             self._write(result)
             raise ControllerFailed("replacement restart count is inconsistent")
+        if result.get("explicit_start_pending") is True:
+            result.update(
+                explicit_start_pending=False,
+                explicit_start_issued=current.n_restarts == old.n_restarts,
+                start_reconciled="automatic" if current.n_restarts > old.n_restarts else "explicit",
+            )
         result["restart_count"] = "PASS"
         health_deadline = self.ops.monotonic() + self.manifest.replacement_wait_seconds
         healthy = self.ops.health_check(self.manifest, current)
@@ -705,12 +713,27 @@ class BoundedRestartController:
             drain.release()
         return self._finalize_acceptance(result, replacement)
 
-    def run(self, *, execute: bool) -> dict[str, Any]:
-        if not execute:
+    def _committed_evidence(self) -> dict[str, Any]:
+        existing = self._load_existing()
+        if not existing or existing.get("restart_budget_consumed") != 1 or existing.get(
+            "controller_sha256"
+        ) != self.manifest.controller_sha256:
+            raise ControllerBlocked("recovery requires matching committed evidence")
+        return existing
+
+    def run(self, *, execute: bool, recovery_only: bool = False) -> dict[str, Any]:
+        lease_manifest = self.manifest
+        if recovery_only:
+            self._committed_evidence()
+            lease_manifest = replace(self.manifest, expires_at=self.ops.wall_now() + timedelta(minutes=10))
+        elif not execute:
             return self._run_preflight_read_only()
-        lifecycle = self.ops.acquire_lifecycle(self.manifest)
+        lifecycle = self.ops.acquire_lifecycle(lease_manifest)
         try:
-            result = self._run_under_lease()
+            if recovery_only:
+                result = self._recover_committed(self._committed_evidence())
+            else:
+                result = self._run_under_lease()
         except BaseException as primary:
             try:
                 lifecycle.release()
@@ -783,6 +806,7 @@ class BoundedRestartController:
             drain_written = False
             drain_released = False
             try:
+                self._assert_authorized()
                 drain.write_request()
                 drain_written = True
                 result["state"] = "HANDOFF"
@@ -812,13 +836,8 @@ class BoundedRestartController:
                 last = Occupancy()
                 while True:
                     last = self.ops.sample_occupancy(self.manifest)
-                    elapsed = min(
-                        self.manifest.handoff_deadline_seconds,
-                        max(
-                            0.0,
-                            elapsed_before_resume + self.ops.monotonic() - start,
-                        ),
-                    )
+                    sampled_at = self.ops.monotonic()
+                    elapsed = max(0.0, elapsed_before_resume + sampled_at - start)
                     result["samples"].append(
                         {
                             "elapsed_seconds": elapsed,
@@ -827,7 +846,8 @@ class BoundedRestartController:
                     )
                     self._write(result)
                     if (
-                        self.manifest.bootstrap_mode is None
+                        sampled_at <= deadline
+                        and self.manifest.bootstrap_mode is None
                         and last.quiet_for(old.pid)
                     ):
                         stable += 1
@@ -840,18 +860,21 @@ class BoundedRestartController:
                         mode = "FORCED"
                         break
                     drain.refresh_request()
-                    self.ops.sleep(
-                        min(
-                            self.manifest.sample_interval_seconds,
-                            deadline - self.ops.monotonic(),
-                        )
-                    )
+                    remaining = deadline - self.ops.monotonic()
+                    if remaining <= 0:
+                        mode = "FORCED"
+                        break
+                    self.ops.sleep(min(self.manifest.sample_interval_seconds, remaining))
 
                 self._assert_authorized()
                 final_source = self.ops.source_identity(self.manifest)
                 self._assert_source(final_source)
                 final_old = self.ops.service_identity(self.manifest)
                 self._assert_old_service(final_old)
+                self._assert_authorized()
+                if mode == "FORCED":
+                    self.ops.prepare_interruption(self.manifest, last)
+                    self._assert_authorized()
                 result["remaining_occupancy"] = last.to_mapping()
                 result["restart_mode"] = mode
                 result["handoff_within_180s"] = "PASS" if mode == "GRACEFUL" else "TIMEOUT"
@@ -861,6 +884,7 @@ class BoundedRestartController:
                 result["old_cgroup_pids"] = list(last.cgroup_pids or (final_old.pid,))
                 self._write(result)
 
+                self._assert_authorized()
                 if mode == "GRACEFUL":
                     self.ops.graceful_restart(self.manifest)
                     replacement = self._verify_replacement(
@@ -870,7 +894,6 @@ class BoundedRestartController:
                         allow_start=False,
                     )
                 else:
-                    self.ops.prepare_interruption(self.manifest, last)
                     try:
                         self.ops.force_kill(self.manifest, final_old)
                     except ForceKillCommandFailed as exc:
@@ -1051,7 +1074,7 @@ class SystemdOperations:
         if not database.is_file():
             return 0
         try:
-            uri = f"file:{database}?mode=ro"
+            uri = f"{database.absolute().as_uri()}?mode=ro"
             with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
                 row = conn.execute(
                     "SELECT COUNT(*) FROM executions "
@@ -1190,6 +1213,8 @@ class SystemdOperations:
         current = self.service_identity(manifest)
         if current.pid != old.pid or current.proc_start_ticks != old.proc_start_ticks:
             raise ControllerBlocked("service generation changed before force kill")
+        if self.wall_now() >= manifest.expires_at:
+            raise ControllerBlocked("authorization expired before force kill")
         try:
             self._run(
                 self._systemctl(manifest)
@@ -1303,15 +1328,16 @@ class SystemdOperations:
         return result
 
 
-def _load_manifest(path: Path, *, now: datetime | None = None) -> Manifest:
+def _load_manifest(path: Path, *, now: datetime | None = None, recovery_only: bool = False) -> Manifest:
     try:
         encoded = path.read_bytes()
         raw = json.loads(encoded)
     except (OSError, json.JSONDecodeError) as exc:
         raise ValueError(f"cannot read manifest: {exc}") from exc
     return Manifest.from_mapping(
-        raw,
+        _require_mapping(raw, "manifest"),
         controller_path=Path(__file__).resolve(),
+        recovery_only=recovery_only,
         now=now,
         manifest_sha256=hashlib.sha256(encoded).hexdigest(),
     )
@@ -1320,7 +1346,9 @@ def _load_manifest(path: Path, *, now: datetime | None = None) -> Manifest:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path)
-    parser.add_argument("--execute", action="store_true", help="perform the authorized drain/restart")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true", help="perform the authorized drain/restart")
+    mode.add_argument("--recover-only", action="store_true", help="verify a committed replacement and clear its owned drain")
     parser.add_argument("--print-controller-sha256", action="store_true")
     args = parser.parse_args(argv)
     if args.print_controller_sha256:
@@ -1329,8 +1357,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.manifest is None:
         parser.error("--manifest is required unless --print-controller-sha256 is used")
     try:
-        manifest = _load_manifest(args.manifest)
-        result = BoundedRestartController(manifest, SystemdOperations()).run(execute=args.execute)
+        manifest = _load_manifest(args.manifest, recovery_only=args.recover_only)
+        result = BoundedRestartController(manifest, SystemdOperations()).run(
+            execute=args.execute, recovery_only=args.recover_only,
+        )
     except (ValueError, ControllerBlocked, ControllerFailed) as exc:
         print(f"BLOCKED: {exc}", file=sys.stderr)
         return 2

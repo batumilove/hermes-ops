@@ -1,7 +1,7 @@
 # Bounded restart controller (ops extraction candidate)
 
 `hermes_bounded_restart.py` is the hermes-agent bounded gateway restart controller,
-extracted from `hermes_cli/bounded_restart.py` (hermes-agent `2b8934b3`,
+extracted from `hermes_cli/bounded_restart.py` (hermes-agent `85392c13`,
 content hash pinned in `SOURCE.json`). It is an **additive candidate**:
 nothing invokes it yet, and the live controller stays in hermes-agent.
 
@@ -60,7 +60,14 @@ Requires Linux, a user-systemd `hermes-gateway.service` with `KillMode=control-g
 python hermes_bounded_restart.py --print-controller-sha256    # seal this into controller.sha256
 python hermes_bounded_restart.py --manifest transaction.json  # identity-only preflight, no evidence
 python hermes_bounded_restart.py --manifest transaction.json --execute
+python hermes_bounded_restart.py --manifest transaction.json --recover-only
 ```
+
+After authorization expires, use `--recover-only` with the original, unedited
+manifest. Matching committed evidence is required before and under a fresh ten-minute
+lifecycle lease. This mode only verifies an existing replacement, clears its owned
+drain and checks acceptance. It cannot write a new drain, restart or start a service.
+An orphaned lifecycle record still requires operator reconciliation before retrying.
 
 `CONTROLLER_VERSION` is still 8 and the manifest schema is unchanged. A manifest sealed
 for the hermes_cli file does not validate here (different bytes), so every transaction is

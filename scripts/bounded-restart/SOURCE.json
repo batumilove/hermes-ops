@@ -1,12 +1,12 @@
 {
   "repository": "batumilove/hermes-agent",
-  "commit": "2b8934b3fd3fcba40b4ccec747c698afb70f6705",
+  "commit": "85392c1350bce4157bab76143116eb7c049c90ca",
   "files": {
     "hermes_bounded_restart.py": "hermes_cli/bounded_restart.py"
   },
-  "source_sha256": "0a4401a834e546d45926d449954c7e8de6ffe50db95fe61cfc1cec40eb4925b3",
-  "source_blob_at_commit": "e71d2837fefe234bd8a9d5dd30c70a0643dbcb74",
-  "extracted_sha256": "f57d1a4c5fa5fad98d36a841915a91cd7b6a191a12c4add3b362449ddb6652db",
+  "source_sha256": "1b86162900a422fed0f3a2f0d436c2f78b7854a99de0e9a6dfe11edf6bfaf407",
+  "source_blob_at_commit": "0bf712fb57181e2118b90ff2ab8d7c4bceddc18c",
+  "extracted_sha256": "a5ddafa4170fd8e31dcec03408c29e891848454c2ebe5b1da19351b90f5db761",
   "controller_version": 8,
   "manifest_schema": "hermes-bounded-handoff-force-restart/v1",
   "result_schema": "hermes-bounded-handoff-force-restart-result/v1",

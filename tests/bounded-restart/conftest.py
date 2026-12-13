@@ -233,6 +233,8 @@ def fake_ops_type(module):
             self.events.append("interruption:prepare")
 
         def force_kill(self, manifest, old):
+            if self.force_kill_error is not None and not isinstance(self.force_kill_error, module.ForceKillCommandFailed):
+                raise self.force_kill_error
             self.events.append("restart:force-kill")
             self.current_service = replace(old, active_state="inactive", sub_state="dead")
             if self.force_kill_error is not None:
@@ -460,7 +462,7 @@ EXPECTED = {
         "verification did not pass", *COMMITTED_BLOCKED, "FORCED", 1, force_kills=1
     ),
     "force_kill_identity_block": expect(
-        "generation changed before force kill", *COMMITTED_BLOCKED, "FORCED", 1, force_kills=1
+        "generation changed before force kill", *COMMITTED_BLOCKED, "FORCED", 1
     ),
     "explicit_start_when_policy_does_not_replace": expect(
         None, *VERIFIED, "FORCED", 1, force_kills=1, starts=1, drain_clear=1
@@ -580,12 +582,15 @@ def run_case(module, tmp_path: Path, controller_path: Path, case: str) -> dict:
     except (module.ControllerBlocked, module.ControllerFailed) as exc:
         error = f"{type(exc).__name__}: {exc}"
     evidence = manifest.evidence_root / "controller-result.json"
-    if evidence.exists():
-        result = json.loads(evidence.read_text(encoding="utf-8"))
-    if result is not None:
-        # Each file seals its own bytes: the two hashes are the one expected difference.
-        result = {**result, "controller_sha256": "<sealed>", "manifest_sha256": "<sealed>"}
-    return {"case": case, "error": error, "result": result, "events": ops.events, "mono": ops.mono, "executes": execute}
+    persisted = json.loads(evidence.read_text(encoding="utf-8")) if evidence.exists() else None
+    if error is None and execute:
+        assert result == persisted
+    for record in (result, persisted):
+        if record is not None:
+            record.update(controller_sha256="<sealed>", manifest_sha256="<sealed>")
+    return {"case": case, "error": error, "returned": result, "persisted": persisted,
+            "result": result if error is None else persisted, "events": ops.events,
+            "mono": ops.mono, "executes": execute}
 
 
 def assert_matches(outcome: dict, expected: dict) -> None:
@@ -623,7 +628,8 @@ def assert_lease_discipline(outcome: dict) -> None:
 
 def assert_same_outcome(left: dict, right: dict) -> None:
     assert left["error"] == right["error"]
-    assert left["result"] == right["result"]
+    assert left["returned"] == right["returned"]
+    assert left["persisted"] == right["persisted"]
     assert left["events"] == right["events"]
     assert left["mono"] == right["mono"]
 
@@ -954,6 +960,12 @@ def harness():
         legacy_sha=LEGACY_SHA,
         load_controller=load_controller,
         load_manifest=load_manifest,
+        fake_ops_type=fake_ops_type,
+        live_backend=live_backend,
+        replacement_identity=replacement_identity,
+        write_committed_evidence=write_committed_evidence,
+        forced_handoff=forced_handoff,
+        quiet=quiet,
         manifest_mapping=manifest_mapping,
         run_case=run_case,
         case_details=_case_details,
