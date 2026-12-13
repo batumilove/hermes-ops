@@ -1,0 +1,56 @@
+{
+  "repository": "batumilove/hermes-agent",
+  "commit": "85392c1350bce4157bab76143116eb7c049c90ca",
+  "files": {
+    "hermes_bounded_restart.py": "hermes_cli/bounded_restart.py"
+  },
+  "source_sha256": "1b86162900a422fed0f3a2f0d436c2f78b7854a99de0e9a6dfe11edf6bfaf407",
+  "source_blob_at_commit": "0bf712fb57181e2118b90ff2ab8d7c4bceddc18c",
+  "extracted_sha256": "a5ddafa4170fd8e31dcec03408c29e891848454c2ebe5b1da19351b90f5db761",
+  "controller_version": 8,
+  "manifest_schema": "hermes-bounded-handoff-force-restart/v1",
+  "result_schema": "hermes-bounded-handoff-force-restart-result/v1",
+  "divergences": [
+    "Module docstring names the path invocation instead of python -m hermes_cli.bounded_restart.",
+    "No top-level import of the private hermes_cli._subprocess_compat: process_start_time_stdlib is defined here with that helper's verbatim body, so service_identity and sealed old_proc_start_ticks values are unchanged.",
+    "Every other top-level statement is AST-identical to the source; tests/bounded-restart/test_bounded_restart_parity.py fails when either file drifts."
+  ],
+  "host_contracts": [
+    {
+      "module": "gateway.lifecycle_lease",
+      "symbols": [
+        "LifecycleLeaseBlocked",
+        "acquire_lifecycle_lease"
+      ],
+      "borrowed_by": "SystemdOperations.acquire_lifecycle"
+    },
+    {
+      "module": "gateway.drain_control",
+      "symbols": [
+        "acquire_drain_ownership",
+        "read_drain_request"
+      ],
+      "borrowed_by": "SystemdOperations.acquire_drain, SystemdOperations._assert_drain_owned"
+    },
+    {
+      "module": "gateway.control_socket",
+      "symbols": [
+        "query_gateway_control"
+      ],
+      "borrowed_by": "SystemdOperations._query_gateway"
+    }
+  ],
+  "tests": "tests/bounded-restart preserves the controller contracts with external imports; the parity module skips when the Hermes source checkout is absent",
+  "cutover": {
+    "status": "not cut over: additive candidate. The live controller stays hermes-agent hermes_cli/bounded_restart.py.",
+    "requires": [
+      "The pinned source passes parity and is reachable from the published hermes-agent history.",
+      "The installed gateway still exposes the three host_contracts modules and the status/identify shapes the controller parses.",
+      "Each transaction manifest is re-sealed with --print-controller-sha256 of the installed ops file.",
+      "A reviewed installer places the file on a Linux user-systemd host and runs it with the gateway's interpreter.",
+      "hermes-ops is published and hermes-agent moves .github/batumi-components.lock.yaml off 16bf4bce5dd876d9fc29dd7278e076287c0fdb37 with its pin tests.",
+      "The gateway-drain-control-ownership patch drops hermes_cli/bounded_restart.py and its test paths in the same change that makes this file live, so exactly one implementation remains."
+    ],
+    "details": "README.md"
+  }
+}
