@@ -1,4 +1,4 @@
-name: Bounded restart contracts
+name: Gateway operations contracts
 
 on:
   pull_request:
@@ -30,5 +30,7 @@ jobs:
         with:
           path: hermes-ops
           persist-credentials: false
-      - name: Exercise Bounded restart against Hermes
+      - name: Exercise bounded restart against Hermes
         run: scripts/run_tests.sh "$PWD/hermes-ops/tests/bounded-restart" -j 2
+      - name: Read evidence from the pinned gateway
+        run: scripts/run_tests.sh "$PWD/hermes-ops/tests/gateway-diagnostics" -j 2
