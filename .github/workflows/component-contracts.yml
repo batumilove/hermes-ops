@@ -1,0 +1,36 @@
+name: Gateway operations contracts
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the compatible Hermes runtime
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          repository: batumilove/hermes-agent
+          ref: cae58536c30b99cb85dbed607a091b00b0863714
+          persist-credentials: false
+      - name: Prepare locked test dependencies
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '[]'
+          test-environment: 'true'
+      - name: Check out the candidate component
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          path: hermes-ops
+          persist-credentials: false
+      - name: Exercise bounded restart against Hermes
+        run: scripts/run_tests.sh "$PWD/hermes-ops/tests/bounded-restart" -j 2
+      - name: Read evidence from the pinned gateway
+        run: scripts/run_tests.sh "$PWD/hermes-ops/tests/gateway-diagnostics" -j 2

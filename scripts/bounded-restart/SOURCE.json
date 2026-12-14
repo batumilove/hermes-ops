@@ -1,6 +1,6 @@
 {
   "repository": "batumilove/hermes-agent",
-  "commit": "85392c1350bce4157bab76143116eb7c049c90ca",
+  "commit": "cae58536c30b99cb85dbed607a091b00b0863714",
   "files": {
     "hermes_bounded_restart.py": "hermes_cli/bounded_restart.py"
   },
@@ -8,6 +8,8 @@
   "source_blob_at_commit": "0bf712fb57181e2118b90ff2ab8d7c4bceddc18c",
   "extracted_sha256": "a5ddafa4170fd8e31dcec03408c29e891848454c2ebe5b1da19351b90f5db761",
   "controller_version": 8,
+  "entry_point": "hermes_bounded_restart.py",
+  "installer": "install_bounded_restart.py",
   "manifest_schema": "hermes-bounded-handoff-force-restart/v1",
   "result_schema": "hermes-bounded-handoff-force-restart-result/v1",
   "divergences": [
@@ -42,13 +44,13 @@
   ],
   "tests": "tests/bounded-restart preserves the controller contracts with external imports; the parity module skips when the Hermes source checkout is absent",
   "cutover": {
-    "status": "not cut over: additive candidate. The live controller stays hermes-agent hermes_cli/bounded_restart.py.",
+    "status": "Explicit installation required; activation and retained releases are host-specific.",
     "requires": [
       "The pinned source passes parity and is reachable from the published hermes-agent history.",
       "The installed gateway still exposes the three host_contracts modules and the status/identify shapes the controller parses.",
       "Each transaction manifest is re-sealed with --print-controller-sha256 of the installed ops file.",
-      "A reviewed installer places the file on a Linux user-systemd host and runs it with the gateway's interpreter.",
-      "hermes-ops is published and hermes-agent moves .github/batumi-components.lock.yaml off 16bf4bce5dd876d9fc29dd7278e076287c0fdb37 with its pin tests.",
+      "install_bounded_restart.py, run as the gateway's user from a reviewed checkout, verifies the package and places it on a Linux user-systemd host; the interpreter it is given is the gateway unit's own.",
+      "hermes-ops is published and hermes-agent's .github/batumi-components.lock.yaml pins a hermes-ops commit that contains this package, with its pin tests.",
       "The gateway-drain-control-ownership patch drops hermes_cli/bounded_restart.py and its test paths in the same change that makes this file live, so exactly one implementation remains."
     ],
     "details": "README.md"
