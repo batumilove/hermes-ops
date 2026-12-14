@@ -1,15 +1,20 @@
-# Bounded restart controller (ops extraction candidate)
+# Bounded restart controller
 
-`hermes_bounded_restart.py` is the hermes-agent bounded gateway restart controller,
-extracted from `hermes_cli/bounded_restart.py` (hermes-agent `85392c13`,
-content hash pinned in `SOURCE.json`). It is an **additive candidate**:
-nothing invokes it yet, and the live controller stays in hermes-agent.
+`hermes_bounded_restart.py` is the external gateway restart controller extracted from
+`hermes_cli/bounded_restart.py` at hermes-agent `cae58536`. The package does not
+activate itself. Follow the cutover conditions before retiring the built-in copy.
+
+This directory is the package. It is consumed the way every other hermes-ops
+surface is consumed, as a reviewed commit, and its installer places it on the
+gateway host under the account that runs the gateway. Nothing here updates
+hermes-agent or replaces its updater.
 
 | Path | Role |
 | --- | --- |
 | `hermes_bounded_restart.py` | The sealed controller: manifest validation, the dependency-injected state machine, the Linux user-systemd backend and the CLI. One file on purpose: a manifest seals `controller.sha256` over the executing bytes. |
-| `SOURCE.json` | Provenance pin: source repo, commit, content hashes, the allowed divergences, the borrowed gateway contracts and the cutover conditions. |
-| `tests/bounded-restart/` | Contract tests (no Hermes checkout needed) and parity tests against the source (skipped without a checkout). |
+| `SOURCE.json` | Provenance pin: source repo, commit, content hashes, the allowed divergences, the borrowed gateway contracts and the cutover conditions. Also names the entry point the installer verifies. |
+| `install_bounded_restart.py` | The installer: verifies the package and the gateway's interpreter, then places one content-addressed release under a user-owned prefix. It cannot run a transaction. |
+| `tests/bounded-restart/` | Contract, backend and installer tests (no Hermes checkout needed), the native Linux acceptance lane, and parity tests against the source (skipped without a checkout). |
 
 ## What was kept
 
@@ -48,8 +53,10 @@ re-implemented here:
 | `gateway.control_socket` | `query_gateway_control` | `_query_gateway` |
 
 The file has no import-time dependency on Hermes. If the gateway package is not
-importable in the executing interpreter, the lazy import raises, the transaction ends
-`FAILED` or `BLOCKED` without a restart, and an uncommitted drain marker is cleared.
+importable in the executing interpreter, the lazy import raises before any mutation:
+the lifecycle lease is the first call, so nothing has been written, and a drain taken
+later ends the transaction `FAILED` without a restart and clears its uncommitted marker.
+The installer refuses such an interpreter up front (its second probe).
 
 ## Running it
 
@@ -57,11 +64,15 @@ Requires Linux, a user-systemd `hermes-gateway.service` with `KillMode=control-g
 `mixed`, and the gateway's own interpreter. Nothing here restarts anything by itself.
 
 ```bash
-python hermes_bounded_restart.py --print-controller-sha256    # seal this into controller.sha256
-python hermes_bounded_restart.py --manifest transaction.json  # identity-only preflight, no evidence
-python hermes_bounded_restart.py --manifest transaction.json --execute
-python hermes_bounded_restart.py --manifest transaction.json --recover-only
+python "$CONTROLLER" --print-controller-sha256    # seal this into controller.sha256
+python "$CONTROLLER" --manifest transaction.json  # identity-only preflight, no evidence
+python "$CONTROLLER" --manifest transaction.json --execute
+python "$CONTROLLER" --manifest transaction.json --recover-only
 ```
+
+`CONTROLLER` is the installed path the installer prints (below), run with the
+gateway's interpreter. The same four commands work on `hermes_bounded_restart.py`
+in a checkout, but a manifest is sealed for exactly those bytes at that path.
 
 After authorization expires, use `--recover-only` with the original, unedited
 manifest. Matching committed evidence is required before and under a fresh ten-minute
@@ -73,25 +84,78 @@ An orphaned lifecycle record still requires operator reconciliation before retry
 for the hermes_cli file does not validate here (different bytes), so every transaction is
 sealed against the file that will execute it.
 
+## Packaging and installation
+
+The reviewed commit is the artifact: hermes-agent pins hermes-ops by full SHA and its
+pin test (`tests/test_hermes_ops_pull_budget_pin.py`) holds the lock and the workflows
+to one commit, so there is no tarball to sign or mirror. The installer takes this
+directory from that checkout and refuses everything it cannot prove.
+
+```bash
+# on the gateway host, as the account that runs hermes-gateway.service
+: "${GATEWAY_PYTHON:?set the absolute path to the gateway environment Python}"
+: "${REVIEWED:?set the reviewed extracted_sha256 from the pinned SOURCE.json}"
+CONTROLLER_DIR=scripts/bounded-restart
+
+"$GATEWAY_PYTHON" "$CONTROLLER_DIR/install_bounded_restart.py" --check \
+  --controller-sha256 "$REVIEWED" --python "$GATEWAY_PYTHON"
+"$GATEWAY_PYTHON" "$CONTROLLER_DIR/install_bounded_restart.py" \
+  --controller-sha256 "$REVIEWED" --python "$GATEWAY_PYTHON"
+"$GATEWAY_PYTHON" "$CONTROLLER_DIR/install_bounded_restart.py" --verify
+```
+
+`--check` runs every fence, including both interpreter probes, and writes nothing.
+The default prefix is `~/.local/libexec/hermes-bounded-restart`; `--prefix` names
+another absolute, user-owned directory outside the Hermes home. The result is one
+content-addressed release and a pointer:
+
+```
+<prefix>/releases/<sha256[:12]>/hermes_bounded_restart.py
+<prefix>/releases/<sha256[:12]>/SOURCE.json
+<prefix>/releases/<sha256[:12]>/SHA256SUMS
+<prefix>/current -> releases/<sha256[:12]>
+```
+
+What the installer proves before it writes, in this order:
+
+1. It is not root. The v1 backend is user systemd, so the controller runs as the
+   gateway's user from a prefix that user owns.
+2. The package describes its own bytes: the entry point is a regular file whose
+   SHA-256 is `SOURCE.json` `extracted_sha256`, which is also the reviewed
+   `--controller-sha256` the operator passes; the file's `CONTROLLER_VERSION` equals the
+   pin's `controller_version`; `host_contracts` names a module and its symbols.
+3. `--python` is an absolute executable path. It is not resolved: a venv's `bin/python`
+   is a symlink whose name selects the venv.
+4. The prefix is absolute, not a symbolic link, not `/`, outside `HERMES_HOME`, owned by
+   the current account when it exists, and its `current` is a symlink or absent.
+5. The gateway's interpreter executes the package file and prints the reviewed digest.
+6. The same interpreter imports every `host_contracts` module and finds each symbol.
+   The probe inherits no `PYTHON*` variable (it sets only `PYTHONDONTWRITEBYTECODE`, so
+   it writes no bytecode into the gateway's installation) and runs from the package
+   directory, so a source checkout in the installer's working directory cannot answer
+   for the gateway: what resolves is what the gateway's own installation resolves.
+
+A release is written once, into a staging directory, then renamed into place; a
+release that already exists must match the package byte for byte or the install stops
+before `current` moves. The installer verifies the staged bytes and runs the seal
+probe on the final release path before switching `current`. It never deletes a release, never
+writes under `HERMES_HOME`, never touches a lifecycle lease or a drain marker, never
+calls systemd, and has no code path that runs `--execute`.
+
+The retention rule follows from the seal: evidence binds `controller_sha256` to the
+bytes that wrote it, so a transaction that crashed after its restart commit recovers
+only through the release it was sealed for. Keep every release until no evidence root
+under the operator's control names its digest; until then the recovery command is
+`python <prefix>/releases/<sha256[:12]>/hermes_bounded_restart.py --manifest <original>
+--recover-only`. Moving to another generation is installing it (both releases remain);
+rolling back is installing the earlier one again, which only moves `current`.
+
 ## External pins
 
-- **hermes-agent to hermes-ops.** `.github/batumi-components.lock.yaml` pins `hermes-ops`
-  at `16bf4bce5dd876d9fc29dd7278e076287c0fdb37`. `deploy-compose.yml`,
-  `promote-compose.yml`, `stack-ci-shadow.yml` and
-  `staging-telegram-socket-diagnostics.yml` call it by that SHA, and
-  `tests/test_hermes_ops_pull_budget_pin.py` guards it. This revision is in the remote
-  main branch's history but predates the controller. Publish the controller before
-  updating the lock and workflow pins together.
-- **hermes-agent patch queue.** `.github/batumi-patches.yaml`, patch
-  `gateway-drain-control-ownership`, lists `hermes_cli/bounded_restart.py` and
-  `tests/hermes_cli/test_bounded_restart_controller.py` among its own paths and runs them
-  through `scripts/run_tests.sh`. The controller is one file of a larger drain and lease
-  contract, not a standalone tool.
-- **Source state.** `SOURCE.json` records the exact source commit, Git blob and SHA-256
-  for the host controller that uses `process_start_time_stdlib` for Linux process identity.
-- **Precedent.** On `origin/main`, `plugins/honcho-ops/SOURCE.json` and
-  `.github/workflows/honcho-ops.yml` check out a pinned hermes-agent ref and run the ops
-  contracts through `scripts/run_tests.sh`. The same shape applies here.
+The hermes-agent component lock and its four reusable workflow callers must name
+the same reviewed hermes-ops commit. Check with `tests/test_hermes_ops_pull_budget_pin.py`.
+The initial extraction (`35d110e`) lacks the installer. `SOURCE.json` pins the source
+blob and SHA-256 at the merged runtime used by the Linux contract workflow.
 
 ## Systemd shortcut coupling
 
@@ -116,41 +180,81 @@ cut over to this file without a container backend, which v1 does not have.
 
 ## Cutover conditions
 
-All of these hold before the ops copy becomes the live controller. None was done here.
+- Check `.github/workflows/component-contracts.yml` for native Linux tests and parity
+  against the pinned Hermes source, including the real filesystem lease.
+- Verify the host imports the required modules, can report live PID-bound identity
+  and occupancy, and supports the existing lifecycle and drain-owner contracts.
+- Verify installation and seal new manifests for the installed bytes. Never change
+  historical transaction evidence or transfer a restart budget to another release.
+- Only then retire the built-in controller and its tests from the
+  `gateway-drain-control-ownership` record. Retain the gateway lifecycle contracts.
+  The other restart paths listed above do not share this controller's budget.
 
-1. The pinned source is reachable in published hermes-agent history and passes parity.
-2. The installed gateway still exposes the three borrowed modules and the `status` and
-   `identify` shapes the controller parses (`occupancy.*`, `writer_pid`, `code_sha`), and
-   still accepts the drain principal `bounded-handoff-force-restart` and the lease purpose
-   `bounded-restart`.
-3. A reviewed installer places the file on the host, in the pattern of
-   `scripts/deploy/install-hermes-deployment-controller.sh`, and runs it with the
-   gateway's interpreter on a Linux user-systemd host.
-4. Every transaction manifest is sealed with this file's `--print-controller-sha256` and
-   `controller.version` 8.
-5. hermes-ops is published, and hermes-agent moves the component lock off `16bf4bce`
-   together with its pin tests.
-6. `gateway-drain-control-ownership` drops `hermes_cli/bounded_restart.py` and its test
-   paths in the same change as the switch, so exactly one implementation remains. Its
-   native Linux-lane tests are carried by `tests/bounded-restart`.
-7. The shortcuts above are either routed through the controller or stay documented as
-   outside the budget.
+## Migration
 
-Until then the hermes-agent file is the only controller. This copy exists so the move is
-a tested, reviewable step rather than a rewrite.
+The order matters: a manifest sealed for bytes that are not installed is refused, and
+a committed transaction is recovered only by the bytes that committed it.
+
+1. **Confirm the consumer side.** hermes-agent's lock names a hermes-ops commit that
+   contains this package and its pin test passes; parity passes against the pinned
+   source; the installer at that commit is reviewed.
+2. **Preflight the host.** As the gateway's user, run the installer with `--check` and the
+   interpreter for the unit's active Hermes environment. For PM source installs use
+   `pm.environments.venv_python(committed_venv(project_root))` from the owning checkout
+   and profile, not the bare Python launcher. Stop if no committed environment exists.
+   Exit 0 means the package is intact, the
+   interpreter prints the reviewed digest and imports every borrowed contract. A missing
+   module or symbol means the installed gateway does not expose what the controller
+   borrows: stop at condition 2, do not work around it.
+3. **Install and record.** Run the installer without `--check`. Record the
+   `controller_sha256` line it prints; it equals `SOURCE.json` `extracted_sha256` at the
+   pinned commit. `--verify` reports the same digest and `ok: true`.
+4. **Seal manifests against the installed file.** `controller.sha256` is that digest and
+   `controller.version` is 8. A manifest sealed for `hermes_cli/bounded_restart.py` does
+   not validate here, and the reverse holds after the switch: the two files are different
+   bytes on purpose.
+5. **Run transactions only through the installed path.** The seal the controller checks
+   is over the bytes at the path it was invoked from; a copied or edited file is refused
+   before the lifecycle lease is taken.
+6. **Switch implementations.** hermes-agent drops `hermes_cli/bounded_restart.py` and its
+   test paths from `gateway-drain-control-ownership` in the same change that makes this
+   file live, so exactly one implementation remains. Until that change, the hermes-agent
+   file is the live controller and this one is exercised only by tests.
+7. **Roll back by moving the pointer.** Re-run the installer with the earlier reviewed
+   digest: `current` returns to the earlier release and nothing is deleted. A transaction
+   that committed under the later release still recovers only through that later
+   release's own path, so retire a release only after no evidence root names its digest.
 
 ## Tests
 
 ```bash
-# contracts only; any interpreter with pytest
-python -m pytest tests/bounded-restart -q -p no:cacheprovider
-
-# contracts plus parity against the sibling checkout, in the Hermes test environment
-cd ../hermes-agent && scripts/run_tests.sh ../hermes-ops/tests/bounded-restart -q
+# From hermes-agent, run the component suite against the compatible checkout.
+scripts/run_tests.sh ../hermes-ops/tests/bounded-restart -j 2
 ```
 
-No test reaches systemd, git, the control socket or the network: the process and URL
-seams are closed for every test.
+No test reaches systemd, git, the control socket or the network: those seams are
+scripted for every test. Two open on purpose. The installer's probes run for real
+against the test interpreter standing in for the gateway's, because only executing
+bytes can print their seal. The Linux lane reads the host's own `/proc` and cgroup
+entries and is gated by the `platforms` marker the conftest registers, never by a
+patched `sys.platform`.
+
+The hermes-agent Linux lane for `hermes_cli/bounded_restart.py` is carried here as:
+
+| hermes-agent test | Carried by |
+| --- | --- |
+| `test_systemd_lifecycle_lease_binds_exact_candidate_provenance` | backend: `test_lifecycle_lease_binds_the_candidate_provenance` |
+| `test_systemd_lifecycle_lease_real_filesystem_seam` | parity: `test_lifecycle_lease_filesystem_seam_matches_the_source` (Linux, with a checkout) |
+| `test_systemd_force_kill_types_only_subprocess_failure_as_reconcilable` | backend: `test_only_a_failed_kill_command_is_reconcilable` |
+| `test_systemd_occupancy_*`, `test_systemd_bootstrap_*` | controller: the `OCCUPANCY_CASES` table |
+| `test_systemd_cgroup_membership_missing_blocks_instead_of_becoming_empty` | Linux: `test_missing_cgroup_membership_blocks_instead_of_becoming_empty` |
+| `test_systemd_runtime_acceptance_*`, `test_bootstrap_runtime_acceptance_*` | controller: the `ACCEPTANCE_CASES` table |
+
+The Linux module adds what the hermes-agent lane had no test for: the kernel's own
+start time for a live pid, `systemctl show`'s `MainPID` bound to that start time, and
+this process's own `cgroup.procs` read through the production path.
 
 To refresh after the source changes: copy the file again, re-apply the three edits,
-update the two hashes in `SOURCE.json`, and re-run both commands.
+update the two hashes in `SOURCE.json`, and re-run the commands above. A refreshed file
+is a new generation: it is installed beside the previous one, never over it, and
+manifests are re-sealed for the new digest.

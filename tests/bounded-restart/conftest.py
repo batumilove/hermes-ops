@@ -5,8 +5,13 @@ may reach systemd, git, the gateway control socket or the network: those seams
 are closed for every test, so a regression that escapes the scripted operations
 double fails loudly instead of touching a real gateway.
 
-``harness`` hands both test modules the same scripted transactions, so the ops
-copy can be checked on its own and against the Hermes source it came from.
+``harness`` hands the test modules the same scripted transactions, so the ops copy
+can be checked on its own and against the Hermes source it came from.
+
+Two seams open on purpose, each in its own tests. The installer's interpreter
+probe runs for real against this test interpreter standing in for the gateway's
+(``real_subprocess``); the native Linux lane reads this process's own ``/proc`` and
+cgroup entries and is skipped elsewhere by the ``platforms`` marker.
 """
 from __future__ import annotations
 
@@ -14,6 +19,7 @@ import ast
 import hashlib
 import importlib.util
 import json
+import shutil
 import subprocess
 import sys
 import types
@@ -25,9 +31,13 @@ from types import SimpleNamespace
 
 import pytest
 
+REAL_SUBPROCESS_RUN = subprocess.run
+REAL_SUBPROCESS_POPEN = subprocess.Popen
+
 REPO = Path(__file__).resolve().parents[2]
 CONTROLLER_DIR = REPO / "scripts" / "bounded-restart"
 CONTROLLER = CONTROLLER_DIR / "hermes_bounded_restart.py"
+INSTALLER = CONTROLLER_DIR / "install_bounded_restart.py"
 SOURCE_PIN = json.loads((CONTROLLER_DIR / "SOURCE.json").read_text(encoding="utf-8"))
 NOW = datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
 TARGET_SHA = "a" * 40
@@ -49,6 +59,118 @@ def isolated_profile(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", unreachable)
     monkeypatch.setattr(subprocess, "Popen", unreachable)
     monkeypatch.setattr(urllib.request, "urlopen", unreachable)
+
+
+# ── platforms marker: the host-OS gate of the Hermes test tree, kept identical ──
+# A test whose subject is genuinely OS-specific declares the host it belongs to and
+# runs there; elsewhere it is skipped, never run against a patched sys.platform.
+
+_PLATFORM_ALIASES = {
+    "linux": ("linux",),
+    "macos": ("darwin", "macos"),
+    "windows": ("win32", "windows"),
+    "posix": ("linux", "darwin"),
+    "any": (),
+}
+
+
+def _platforms_skip_reason(item) -> str | None:
+    host = sys.platform.lower()
+    for mark in item.iter_markers("platforms"):
+        specs = [str(spec).strip().lower() for spec in mark.args if str(spec).strip()]
+        unknown = [spec for spec in specs if spec.removeprefix("not ").strip() not in _PLATFORM_ALIASES]
+        if unknown:
+            raise pytest.UsageError(f"platforms(): unknown spec(s) {unknown}")
+        matched = False
+        for spec in specs:
+            negate = spec.startswith("not ")
+            wanted = _PLATFORM_ALIASES[spec[4:].strip() if negate else spec]
+            if (not wanted or host in wanted) is not negate:
+                matched = True
+                break
+        if not matched:
+            return f"platforms({', '.join(specs)}); host is {sys.platform}"
+    return None
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "platforms(*specs): run only on hosts matching a spec — linux/macos/windows/posix/any, 'not X' negation",
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        reason = _platforms_skip_reason(item)
+        if reason is not None:
+            item.add_marker(pytest.mark.skip(reason=reason))
+
+
+@pytest.fixture
+def real_subprocess(monkeypatch):
+    """Let one test spawn real children: the installer's probes of the gateway interpreter."""
+    monkeypatch.setattr(subprocess, "run", REAL_SUBPROCESS_RUN)
+    monkeypatch.setattr(subprocess, "Popen", REAL_SUBPROCESS_POPEN)
+
+
+def completed(returncode=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+@pytest.fixture
+def gateway_contracts(monkeypatch):
+    """The three private gateway modules the live backend borrows, reduced to the calls it makes."""
+
+    class LifecycleLeaseBlocked(RuntimeError):
+        pass
+
+    calls = {"lifecycle": None, "drain": None, "queries": []}
+    handle = SimpleNamespace(released=False)
+
+    def read_drain_request(*, home):
+        marker = Path(home) / ".drain_request.json"
+        return json.loads(marker.read_text(encoding="utf-8")) if marker.exists() else None
+
+    lease_module = types.ModuleType("gateway.lifecycle_lease")
+    lease_module.LifecycleLeaseBlocked = LifecycleLeaseBlocked
+
+    def acquire_lifecycle_lease(**kwargs):
+        calls["lifecycle"] = kwargs
+        handle.released = False
+        return handle
+
+    def release():
+        handle.released = True
+
+    lease_module.acquire_lifecycle_lease = acquire_lifecycle_lease
+    handle.release = release
+    drain = types.ModuleType("gateway.drain_control")
+
+    def acquire_drain_ownership(**kwargs):
+        calls["drain"] = kwargs
+        return "drain"
+
+    drain.acquire_drain_ownership = acquire_drain_ownership
+    drain.read_drain_request = read_drain_request
+    control = types.ModuleType("gateway.control_socket")
+
+    def query_gateway_control(home, verb, *, params=None, timeout=None):
+        calls["queries"].append((home, verb, timeout))
+
+    control.query_gateway_control = query_gateway_control
+    for name, module in (
+        ("gateway.lifecycle_lease", lease_module),
+        ("gateway.drain_control", drain),
+        ("gateway.control_socket", control),
+    ):
+        monkeypatch.setitem(sys.modules, name, module)
+    return SimpleNamespace(calls=calls, modules=(lease_module, drain, control), blocked=LifecycleLeaseBlocked, lease=handle)
+
+
+def bare_backend(module):
+    """The live backend without its Linux constructor gate; every seam is scripted per test."""
+    return module.SystemdOperations.__new__(module.SystemdOperations)
 
 
 @pytest.fixture
@@ -80,6 +202,56 @@ def controller():
 @pytest.fixture
 def controller_path():
     return CONTROLLER
+
+
+@pytest.fixture(scope="session")
+def installer():
+    return load_controller(INSTALLER, "install_bounded_restart")
+
+
+@pytest.fixture
+def installer_path():
+    return INSTALLER
+
+
+@pytest.fixture
+def package(tmp_path):
+    """This package staged the way an operator hands it over from a reviewed checkout."""
+    staged = tmp_path / "package"
+    staged.mkdir()
+    for name in ("hermes_bounded_restart.py", "SOURCE.json"):
+        shutil.copyfile(CONTROLLER_DIR / name, staged / name)
+    return staged
+
+
+@pytest.fixture
+def gateway_python(tmp_path):
+    """A stand-in for the gateway unit's interpreter: this interpreter, with the borrowed
+    contracts importable the way an installed gateway makes them."""
+    contracts = tmp_path / "gateway-site" / "gateway"
+    contracts.mkdir(parents=True)
+    (contracts / "__init__.py").write_text("", encoding="utf-8")
+    (contracts / "lifecycle_lease.py").write_text(
+        "class LifecycleLeaseBlocked(RuntimeError):\n    pass\n\n\ndef acquire_lifecycle_lease(**kwargs):\n    return 'lease'\n",
+        encoding="utf-8",
+    )
+    (contracts / "drain_control.py").write_text(
+        "def acquire_drain_ownership(**kwargs):\n    return 'drain'\n\n\ndef read_drain_request(*, home):\n    return None\n",
+        encoding="utf-8",
+    )
+    (contracts / "control_socket.py").write_text(
+        "def query_gateway_control(home, verb, *, params=None, timeout=None):\n    return None\n",
+        encoding="utf-8",
+    )
+    wrapper = tmp_path / "gateway-bin" / "python"
+    wrapper.parent.mkdir()
+    # From its own empty directory: python -c puts the working directory first on sys.path.
+    wrapper.write_text(
+        f'#!/bin/sh\ncd "$(dirname "$0")" && PYTHONPATH="{tmp_path / "gateway-site"}" exec "{sys.executable}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return SimpleNamespace(path=wrapper, contracts=contracts)
 
 
 def old_identity(module):
@@ -958,7 +1130,12 @@ def harness():
         source_pin=SOURCE_PIN,
         now=NOW,
         legacy_sha=LEGACY_SHA,
+        target_sha=TARGET_SHA,
         load_controller=load_controller,
+        bare_backend=bare_backend,
+        old_identity=old_identity,
+        completed=completed,
+        installer_path=INSTALLER,
         load_manifest=load_manifest,
         fake_ops_type=fake_ops_type,
         live_backend=live_backend,

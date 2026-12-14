@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+LINUX_ONLY = pytest.mark.platforms("linux")
+
 OPS_REPO = Path(__file__).resolve().parents[2]
 
 
@@ -82,6 +84,28 @@ def test_scripted_transaction_matches_the_source(
 
     harness.assert_matches(from_source, harness.expected[case])
     harness.assert_same_outcome(from_source, from_ops)
+
+
+@LINUX_ONLY
+def test_lifecycle_lease_filesystem_seam_matches_the_source(
+    source, source_path, controller, controller_path, tmp_path, harness, monkeypatch
+):
+    """The hermes-agent Linux lane's real lease seam, run for both implementations."""
+
+    def observe(module, name, path):
+        manifest = harness.load_manifest(module, tmp_path / name, path)
+        backend = module.SystemdOperations()
+        monkeypatch.setattr(backend, "wall_now", lambda: harness.now)
+        first = backend.acquire_lifecycle(manifest)
+        try:
+            with pytest.raises(module.ControllerBlocked, match="lifecycle lease is busy"):
+                backend.acquire_lifecycle(manifest)
+        finally:
+            first.release()
+        backend.acquire_lifecycle(manifest).release()
+        return sorted(item.name for item in manifest.hermes_home.iterdir())
+
+    assert observe(source, "source", source_path) == observe(controller, "ops", controller_path)
 
 
 def test_lifecycle_lease_discipline_matches_the_source(
