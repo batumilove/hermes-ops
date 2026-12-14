@@ -29,8 +29,8 @@ every borrowed gateway contract ``SOURCE.json`` names.
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
-import importlib.util
 import json
 import os
 import shutil
@@ -92,14 +92,13 @@ def _require_str(value: Any, field: str) -> str:
 
 
 def _controller_version(controller: Path) -> int:
-    spec = importlib.util.spec_from_file_location("hermes_bounded_restart_package", controller)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    try:
-        spec.loader.exec_module(module)
-        return int(module.CONTROLLER_VERSION)
-    finally:
-        del sys.modules[spec.name]
+    # Read the pinned literal without importing the package or creating bytecode.
+    for node in ast.parse(controller.read_bytes()).body:
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "CONTROLLER_VERSION"
+                and isinstance(node.value, ast.Constant) and type(node.value.value) is int):
+            return node.value.value
+    raise InstallBlocked("controller must declare a literal integer CONTROLLER_VERSION")
 
 
 def load_package(directory: Path, *, reviewed_sha256: str) -> Package:
@@ -218,6 +217,7 @@ def _hermes_home() -> Path:
 
 
 def _require_prefix(prefix: Path) -> Path:
+    prefix = prefix.expanduser()
     if not prefix.is_absolute():
         raise InstallBlocked("--prefix must be an absolute path")
     if os.path.islink(os.path.abspath(prefix)):
@@ -351,7 +351,7 @@ def install(package: Package, python: Path, prefix: Path, *, check_only: bool = 
     prefix = Path(report["prefix"])
     for directory in (prefix, prefix / "releases"):
         if not directory.exists():
-            directory.mkdir(mode=0o755)
+            directory.mkdir(mode=0o755, parents=True)
         _require_owned_directory(directory)
     release = _materialize_release(package, prefix / "releases")
     seal = _run_interpreter(

@@ -72,7 +72,7 @@ python "$CONTROLLER" --manifest transaction.json --recover-only
 
 `CONTROLLER` is the installed path the installer prints (below), run with the
 gateway's interpreter. The same four commands work on `hermes_bounded_restart.py`
-in a checkout, but a manifest is sealed for exactly those bytes at that path.
+in a checkout. The seal covers the controller bytes regardless of their location.
 
 After authorization expires, use `--recover-only` with the original, unedited
 manifest. Matching committed evidence is required before and under a fresh ten-minute
@@ -213,15 +213,17 @@ a committed transaction is recovered only by the bytes that committed it.
    `controller.version` is 8. A manifest sealed for `hermes_cli/bounded_restart.py` does
    not validate here, and the reverse holds after the switch: the two files are different
    bytes on purpose.
-5. **Run transactions only through the installed path.** The seal the controller checks
-   is over the bytes at the path it was invoked from; a copied or edited file is refused
-   before the lifecycle lease is taken.
+5. **Run transactions through the installed path.** A byte-identical copy also passes
+   the seal check. Using the retained release keeps the matching bytes available for
+   recovery. Edited bytes fail validation before the lifecycle lease is taken.
 6. **Switch implementations.** hermes-agent drops `hermes_cli/bounded_restart.py` and its
    test paths from `gateway-drain-control-ownership` in the same change that makes this
    file live, so exactly one implementation remains. Until that change, the hermes-agent
    file is the live controller and this one is exercised only by tests.
-7. **Roll back by moving the pointer.** Re-run the installer with the earlier reviewed
-   digest: `current` returns to the earlier release and nothing is deleted. A transaction
+7. **Roll back by moving the pointer.** Run the installer from the earlier reviewed
+   checkout or supply `--package /path/to/earlier/scripts/bounded-restart` with that
+   package's reviewed `--controller-sha256` and the gateway's `--python`.
+   `current` returns to the earlier release and nothing is deleted. A transaction
    that committed under the later release still recovers only through that later
    release's own path, so retire a release only after no evidence root names its digest.
 

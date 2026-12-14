@@ -73,6 +73,28 @@ def test_check_runs_every_fence_and_writes_nothing(
     assert not prefix.exists()
 
 
+def test_default_prefix_on_fresh_home(installer, package, gateway_python, tmp_path, harness, real_subprocess, monkeypatch):
+    home = tmp_path / "fresh"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    prefix = home / ".local/libexec/hermes-bounded-restart"
+    args = ["--package", str(package), "--controller-sha256", harness.source_pin["extracted_sha256"],
+            "--python", str(gateway_python.path)]
+    assert installer.main([*args, "--check"]) == 0
+    assert not (home / ".local").exists()
+    assert installer.main(args) == 0
+    assert (prefix / "current").is_symlink()
+    assert installer.main(["--verify"]) == 0
+
+
+def test_validation_leaves_package_unchanged(installer, tmp_path, harness, monkeypatch):
+    directory = stage(tmp_path)
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    monkeypatch.setattr(sys, "pycache_prefix", None)
+    installer.load_package(directory, reviewed_sha256=harness.source_pin["extracted_sha256"])
+    assert {item.name for item in directory.iterdir()} == {CONTROLLER, "SOURCE.json"}
+
+
 def test_probe_environment_carries_no_python_variables(installer, monkeypatch):
     for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONSAFEPATH", "HERMES_HOME"):
         monkeypatch.setenv(name, "/decoy")
