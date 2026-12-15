@@ -34,6 +34,8 @@ jobs:
         run: scripts/run_tests.sh "$PWD/hermes-ops/tests/bounded-restart" -j 2
       - name: Read evidence from the pinned gateway
         run: scripts/run_tests.sh "$PWD/hermes-ops/tests/gateway-diagnostics" -j 2
+      - name: Exercise live SQLite snapshot and isolated restore
+        run: scripts/run_tests.sh "$PWD/hermes-ops/tests/recovery" -j 2
       - name: Exercise detached regression suite lifecycle
         run: scripts/run_tests.sh "$PWD/hermes-ops/tests/regression" -j 2
       - name: Verify an independent user service when available
