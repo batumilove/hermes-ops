@@ -71,23 +71,47 @@ def rehearse(root, records):
             copy.unlink()
 
 
+def estimated_bytes(source):
+    # A final connection can checkpoint and unlink the WAL at any time.
+    # Sample the main file last so it includes pages from a vanished WAL.
+    try:
+        wal = source.with_name(source.name + "-wal").stat().st_size
+    except FileNotFoundError:
+        wal = 0
+    return source.stat().st_size + wal
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def snapshot(home, destination, names, seconds=900):
     home = home.resolve(strict=True)
-    root = destination.absolute()
+    if destination.is_symlink():
+        raise ValueError("Destination must be a new directory")
+    root = destination.resolve()
     paths = [member(home, name) for name in names]
-    if not paths or len(set(paths)) != len(paths) or root.resolve().is_relative_to(home):
+    if not paths or len(set(paths)) != len(paths) or root.is_relative_to(home):
         raise ValueError("Specify distinct source stores and a new directory outside the home")
-    sizes = [p.stat().st_size + Path(str(p) + "-wal").stat().st_size
-             if Path(str(p) + "-wal").is_file() else p.stat().st_size for p in paths]
+    sizes = [estimated_bytes(p) for p in paths]
     if shutil.disk_usage(root.parent).free < sum(sizes) + max(sizes) + (64 << 20):
         raise OSError("Insufficient space for snapshots and isolated restore")
     root.mkdir(mode=0o700)
+    directories = {root, root.parent}
     records = []
     for source in paths:
         name = str(source.relative_to(home))
         target = root / "stores" / name
         started = time.time()
         copy_store(source, target, seconds)
+        for directory in target.parents:
+            if directory in directories:
+                break
+            directories.add(directory)
         records.append(dict(path=name, bytes=target.stat().st_size, sha256=digest(target),
                             started=started, finished=time.time()))
         print(f"Copied {name} ({target.stat().st_size} bytes)", flush=True)
@@ -97,7 +121,11 @@ def snapshot(home, destination, names, seconds=900):
         json.dump(dict(schema=1, verified=time.time(), stores=records), stream, indent=2)
         stream.flush()
         os.fsync(stream.fileno())
+    # Persist the entire store hierarchy before exposing the manifest.
+    for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
+        sync_directory(directory)
     pending.rename(root / "manifest.json")
+    sync_directory(root)
 
 
 if __name__ == "__main__":
