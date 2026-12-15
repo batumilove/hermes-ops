@@ -34,3 +34,18 @@ jobs:
         run: scripts/run_tests.sh "$PWD/hermes-ops/tests/bounded-restart" -j 2
       - name: Read evidence from the pinned gateway
         run: scripts/run_tests.sh "$PWD/hermes-ops/tests/gateway-diagnostics" -j 2
+      - name: Exercise detached regression suite lifecycle
+        run: scripts/run_tests.sh "$PWD/hermes-ops/tests/regression" -j 2
+      - name: Verify an independent user service when available
+        shell: bash
+        run: |
+          if ! systemctl --user show-environment >/dev/null 2>&1; then
+            echo "::notice::No systemd user manager on this runner"
+            exit 0
+          fi
+          suite="$PWD/hermes-ops/scripts/regression/suite.py"
+          id=$(python3 "$suite" start -- /usr/bin/printf '%s' 'literal $HOME')
+          dir="$HOME/.local/state/hermes-suites/$id"
+          timeout 30 bash -c 'until test -f "$1/result.json"; do sleep 0.2; done' _ "$dir"
+          python3 "$suite" status "$id"
+          test "$(cat "$dir/output.log")" = 'literal $HOME'
