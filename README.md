@@ -101,15 +101,23 @@ below. A merged commit can still be absent from the running service.
    If the updater refused a busy gateway, check the old process and any pending
    recovery before retrying. Preserve any automatic stash until local changes
    have been accounted for.
-2. Match the supervisor's main PID with a fresh `gateway_state.json` under
-   the active profile home. Compare `code_sha` with the intended SHA. For a
-   newer revision, run `git merge-base --is-ancestor "$intended" "$running"`
-   in the application repository and report the actual revision separately.
-3. Wait for `gateway_state` to reach `running`. Compare connections with the
-   expected profile inventory, check the configured health endpoint and inspect
-   restart counts and errors since activation. A dashboard login redirect
-   verifies reachability only.
-4. For an authorized delivery test, use a confirmed private destination and
+2. Follow the [gateway acceptance procedure](scripts/gateway-diagnostics/README.md)
+   to capture a private baseline before updating and verify the target afterward.
+   For a manual check, match the live control socket's `identify` and `status`
+   PID and start time to the supervised process. Check `code_sha` against the
+   intended SHA. If a later release is running, check its ancestry with
+   `git merge-base --is-ancestor "$intended" "$running"` in the application
+   repository and report that revision separately.
+3. Require `gateway_state` to be `running` with no restart requested. Check
+   the scheduler separately. Its `status` must be `running` and its `writer_pid`
+   must match the supervisor's main PID.
+4. Count only platform rows whose `writer_pid` and `writer_start_time` match
+   the live process. Require each to be `connected` with no `needs_attention`
+   flag set. Compare the nonempty served profile and adapter inventories with
+   the baseline. A stale row cannot satisfy a missing connection.
+5. Check the configured health endpoint, restart counts and errors since
+   activation. A dashboard login redirect verifies reachability only.
+6. For an authorized delivery test, use a confirmed private destination and
    a unique reply code. Match the inbound event to the response and its
    delivery receipt. Report any missing evidence without exposing chat text,
    account identifiers or credentials.
