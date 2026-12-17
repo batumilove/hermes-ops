@@ -90,6 +90,32 @@ image. Publication is not staging/production activation.
 
 ## Verify a deployment
 
+Record merge, publication, activation and runtime health separately. Identify
+the intended environment and installation type before choosing the evidence
+below. A merged commit can still be absent from the running service.
+
+### Source-managed gateway
+
+1. Record the intended application SHA and the verified service manager, unit,
+   profile and source root. Compare the updater receipt with the current process.
+   If the updater refused a busy gateway, check the old process and any pending
+   recovery before retrying. Preserve any automatic stash until local changes
+   have been accounted for.
+2. Match the supervisor's main PID with a fresh `gateway_state.json` under
+   the active profile home. Compare `code_sha` with the intended SHA. For a
+   newer revision, run `git merge-base --is-ancestor "$intended" "$running"`
+   in the application repository and report the actual revision separately.
+3. Wait for `gateway_state` to reach `running`. Compare connections with the
+   expected profile inventory, check the configured health endpoint and inspect
+   restart counts and errors since activation. A dashboard login redirect
+   verifies reachability only.
+4. For an authorized delivery test, use a confirmed private destination and
+   a unique reply code. Match the inbound event to the response and its
+   delivery receipt. Report any missing evidence without exposing chat text,
+   account identifiers or credentials.
+
+### Container deployment
+
 1. Bind the Actions run to the exact application merge SHA and reviewed operations
    pin. Inspect the required CI aggregate and applicable jobs; a green count that
    includes skipped jobs or omits a disabled workflow is not full CI evidence.
