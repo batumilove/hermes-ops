@@ -32,6 +32,13 @@ def observe(identity, status, supervisor_pid):
                 profiles=profiles, adapters=sorted(adapters))
 
 
+def capture(path, live, receipt):
+    # A first install has no update history. Only the new receipt proves the update.
+    previous = receipt["update_id"] if receipt is not None else None
+    with os.fdopen(os.open(path, os.O_EXCL | os.O_CREAT | os.O_WRONLY, 0o600), "w") as stream:
+        json.dump(dict(live, receipt=previous), stream)
+
+
 def verify(before, after, receipt, target):
     if not re.fullmatch("[a-f0-9]{40}", target) or target == before["sha"]:
         raise ValueError("expected a new full commit")
@@ -39,7 +46,7 @@ def verify(before, after, receipt, target):
         raise ValueError("gateway generation did not advance to target")
     if any(before[k] != after[k] for k in ("profiles", "adapters")):
         raise ValueError("served profiles or adapters changed")
-    if (receipt["outcome"] != "success" or not receipt["update_id"]
+    if (receipt is None or receipt["outcome"] != "success" or not receipt["update_id"]
             or receipt["update_id"] == before["receipt"]
             or receipt["pre_update"]["sha"] != before["sha"]
             or receipt["post_update"]["sha"] != target):
@@ -48,7 +55,7 @@ def verify(before, after, receipt, target):
         raise ValueError("dependency synchronization failed")
     restart = receipt["gateway_restart"]
     if (restart["killed_pids"] != [] or restart["failed_units"] != []
-            or restart["incomplete"] is not False or restart["phase_error"] is not None):
+            or restart["incomplete"] is not False or restart["phase_error"] not in (None, "")):
         raise ValueError("restart was forced or incomplete")
     if not any(row.get("pid") == after["generation"][0] and row.get("code_sha") == target
                and row.get("state") == "current" for row in receipt["fleet"]):
@@ -76,11 +83,7 @@ def main():
         raise ValueError("supervisor process start time mismatch")
     receipt = read_latest_receipt()
     if args.capture:
-        if receipt["outcome"] != "success" or receipt["post_update"]["sha"] != live["sha"]:
-            raise ValueError("latest receipt does not match the baseline gateway")
-        live["receipt"] = receipt["update_id"]
-        with os.fdopen(os.open(args.baseline, os.O_EXCL | os.O_CREAT | os.O_WRONLY, 0o600), "w") as stream:
-            json.dump(live, stream)
+        capture(args.baseline, live, receipt)
     else:
         verify(json.loads(args.baseline.read_text()), live, receipt, args.target)
     print(f"Healthy profiles={len(live['profiles'])} adapters={len(live['adapters'])}")

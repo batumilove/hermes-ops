@@ -297,3 +297,48 @@ def test_invalid_manifest_and_explicit_extra_store(tmp_path):
     manifest.write_text(json.dumps(data))
     with pytest.raises(ValueError, match="Invalid inventory"):
         snapshot.verify(home, out)
+
+
+def test_retired_exclusion_during_rehearsal(tmp_path, monkeypatch):
+    home = make_home(tmp_path)
+    out = tmp_path / "backup"
+    excluded = "plugins/honcho/cache.db"
+    original = snapshot.rehearse
+
+    def retire(root, records):
+        original(root, records)
+        (home / excluded).unlink()
+
+    monkeypatch.setattr(snapshot, "rehearse", retire)
+    snapshot.snapshot(home, out, None, exclude=[excluded])
+    assert snapshot.verify(home, out) == [excluded]
+
+
+@pytest.mark.parametrize("exclude", [[], ["state.db"]])
+def test_replacement_cannot_inherit_coverage(tmp_path, exclude):
+    home = make_home(tmp_path)
+    out = tmp_path / "backup"
+    snapshot.snapshot(home, out, None, exclude=exclude)
+    with closing(sqlite3.connect(home / "state.db")) as db:
+        db.execute("CREATE TABLE change(i)")
+    assert snapshot.verify(home, out) == []
+    with closing(sqlite3.connect(tmp_path / "replacement")) as db:
+        db.execute("CREATE TABLE sample(i)")
+    (tmp_path / "replacement").replace(home / "state.db")
+    with pytest.raises(ValueError, match="Store replaced"):
+        snapshot.verify(home, out)
+
+
+def test_historical_integrity_is_independent_of_live_coverage(tmp_path):
+    home = make_home(tmp_path)
+    out = tmp_path / "backup"
+    snapshot.snapshot(home, out, None)
+    manifest = out / "manifest.json"
+    stores = json.loads(manifest.read_text())["stores"]
+    manifest.write_text(json.dumps(dict(schema=1, stores=stores[:1])))
+    with pytest.raises(ValueError, match="No store identities"):
+        snapshot.verify(home, out)
+    assert snapshot.verify(tmp_path / "gone", out, integrity_only=True) == []
+    (out / "stores" / stores[0]["path"]).write_bytes(b"bad")
+    with pytest.raises(ValueError, match="checksum"):
+        snapshot.verify(home, out, integrity_only=True)

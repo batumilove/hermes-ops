@@ -114,6 +114,29 @@ def require_coverage(known, selected, exclude):
         raise ValueError(f"Incomplete coverage, add or exclude: {missing}")
 
 
+def identity(path):
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, getattr(stat, "st_birthtime_ns", None)]
+
+
+def check_current(home, selected, excluded, identities):
+    current = {row["path"] for row in discover(home)}
+    require_coverage(current, selected, current.intersection(excluded))
+    gone = []
+    for name in set(selected).union(excluded):
+        if Path(name).is_absolute() or ".." in Path(name).parts or name not in identities:
+            raise ValueError("Invalid store identity")
+        path = home / name
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            gone.append(name)
+            continue
+        if not is_store(member(home, name)) or identity(path) != identities[name]:
+            raise ValueError(f"Store replaced: {name}")
+    return sorted(gone)
+
+
 def copy_store(source, target, seconds):
     end = time.monotonic() + seconds
 
@@ -186,7 +209,7 @@ def snapshot(home, destination, names, seconds=900, *, exclude=(), oversized=DEF
         raise ValueError("Destination must be a new directory outside the home")
     found = discover(home, oversized)
     known = [record["path"] for record in found]
-    selected = [name for name in (known if names is None else names) if name not in exclude]
+    selected = [str(Path(name)) for name in (known if names is None else names) if str(Path(name)) not in exclude]
     require_coverage(known, selected, exclude)
     paths = [member(home, name) for name in selected]
     for path in paths:
@@ -194,6 +217,7 @@ def snapshot(home, destination, names, seconds=900, *, exclude=(), oversized=DEF
             raise ValueError(f"Invalid SQLite source: {path}")
     if not paths or len(set(paths)) != len(paths):
         raise ValueError("Specify distinct source stores")
+    identities = {name: identity(member(home, name)) for name in set(selected).union(exclude)}
     sizes = [estimated_bytes(p) for p in paths]
     if shutil.disk_usage(root.parent).free < sum(sizes) + max(sizes) + (64 << 20):
         raise OSError("Insufficient space for snapshots and isolated restore")
@@ -213,11 +237,11 @@ def snapshot(home, destination, names, seconds=900, *, exclude=(), oversized=DEF
                             started=started, finished=time.time()))
         print(f"Copied {name} ({target.stat().st_size} bytes)", flush=True)
     rehearse(root, records)
-    require_coverage([r["path"] for r in discover(home, oversized)], selected, exclude)
+    check_current(home, selected, exclude, identities)
     pending = root / "manifest.partial"
     with pending.open("x") as stream:
         json.dump(dict(schema=2, verified=time.time(), oversized=oversized, inventory=known,
-                       excluded=sorted(exclude), stores=records), stream, indent=2)
+                       excluded=sorted(exclude), identities=identities, stores=records), stream, indent=2)
         stream.flush()
         os.fsync(stream.fileno())
     # Persist the entire store hierarchy before exposing the manifest.
@@ -227,12 +251,11 @@ def snapshot(home, destination, names, seconds=900, *, exclude=(), oversized=DEF
     sync_directory(root)
 
 
-def verify(home, destination):
+def verify(home, destination, *, integrity_only=False):
     """Re-prove a published manifest without writing: every store discovered now is recorded
     or was excluded, and every recorded snapshot keeps its size and digest.
 
     Returns the recorded stores the home no longer has."""
-    home = home.resolve(strict=True)
     root = destination.resolve()
     if not (root / "manifest.json").is_file():
         raise ValueError("No manifest.json: the snapshot is incomplete")
@@ -255,13 +278,15 @@ def verify(home, destination):
         require_coverage(inventory, recorded, excluded)
     elif excluded:
         raise ValueError("Unsupported exclusions")
-    known = [record["path"] for record in discover(home)]
-    require_coverage(known, recorded, excluded)
     for name, record in sorted(recorded.items()):
         source = member(root / "stores", name)
         if source.stat().st_size != record["bytes"] or digest(source) != record["sha256"]:
             raise ValueError(f"Snapshot checksum mismatch: {name}")
-    return sorted(name for name in recorded if not (home / name).is_file())
+    if integrity_only:
+        return []
+    if manifest["schema"] != 2 or not isinstance(manifest.get("identities"), dict):
+        raise ValueError("No store identities for current coverage, use --integrity-only")
+    return check_current(home.resolve(strict=True), recorded, excluded, manifest["identities"])
 
 
 def main(argv=None):
@@ -276,10 +301,14 @@ def main(argv=None):
                         help="size from which the inventory flags a store as oversized (default: %(default)s)")
     parser.add_argument("--inventory", action="store_true", help="list the discovered stores and exit")
     parser.add_argument("--json", action="store_true", help="print the inventory as JSON")
+    parser.add_argument("--integrity-only", action="store_true",
+                        help="check only the saved files with --verify, ignoring the live home")
     parser.add_argument("--verify", action="store_true",
                         help="check a published manifest against a fresh inventory and exit")
     args = parser.parse_args(argv)
     try:
+        if args.integrity_only and not args.verify:
+            parser.error("--integrity-only requires --verify")
         if args.inventory:
             if args.destination or args.stores or args.verify or args.all or args.exclude:
                 parser.error("--inventory takes only a home")
@@ -294,7 +323,10 @@ def main(argv=None):
         elif args.verify:
             if not args.destination or args.stores or args.all or args.exclude or args.json:
                 parser.error("--verify takes a home and a destination")
-            gone = verify(args.home, args.destination)
+            gone = verify(args.home, args.destination, integrity_only=args.integrity_only)
+            if args.integrity_only:
+                print("Saved snapshot digests verified. Current coverage was not checked.")
+                return 0
             print(f"Verified {args.destination} covers the current inventory"
                   + (f"; no longer in the home: {', '.join(gone)}" if gone else ""))
         else:

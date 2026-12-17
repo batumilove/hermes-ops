@@ -61,6 +61,17 @@ the home now serves (a profile or board created after the snapshot: take a new o
 re-checks the size and SHA-256 of every recorded snapshot. Stores the home no longer has
 are reported, not refused, since the snapshot still holds them.
 
+Keep the live layout stable from inventory through verification. The manifest
+records device and inode numbers and, where available, birth times for copied and
+excluded stores. A replacement at the same path invalidates coverage. These checks
+cannot detect every inode reuse or in-place overwrite. Reconfirm external backups
+for exclusions. Retired exclusions are reported without blocking verification.
+
+For historical snapshots, including schema 1, use
+`python3 scripts/recovery/sqlite_snapshot.py "$HERMES_HOME" "$archive" --verify --integrity-only`.
+This checks saved sizes and SHA-256 digests without reading the home. Only a full
+`--verify` with recorded store identities qualifies a snapshot for a current update.
+
 A directory without `manifest.json` is incomplete. Leave it for investigation and use a new
 destination next time. Never overlay a snapshot on a live database or reuse its WAL.
 
