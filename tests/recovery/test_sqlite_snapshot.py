@@ -286,6 +286,104 @@ def test_new_store_during_rehearsal_blocks_publication(tmp_path, monkeypatch):
     assert not (out / "manifest.json").exists()
 
 
+def replace_summary(home, value):
+    replacement = home / "insights/next"
+    replacement.parent.mkdir(exist_ok=True)
+    with closing(sqlite3.connect(replacement)) as db:
+        db.execute("CREATE TABLE summary(total INTEGER)")
+        db.execute("INSERT INTO summary VALUES (?)", (value,))
+        db.commit()
+    replacement.replace(home / "insights/summary.db")
+
+
+def test_copy_last_rehearses_the_new_generation_after_slow_stores(tmp_path, monkeypatch):
+    home, out = make_home(tmp_path), tmp_path / "backup"
+    name = "insights/summary.db"
+    replace_summary(home, 1)
+    rehearse = snapshot.rehearse
+    checked = []
+
+    def rotate(root, records):
+        rehearse(root, records)
+        checked.append([row["path"] for row in records])
+        if len(checked) == 1:
+            replace_summary(home, 2)
+
+    monkeypatch.setattr(snapshot, "rehearse", rotate)
+    assert snapshot.main([str(home), str(out), "--all", "--copy-last", "./" + name]) == 0
+    assert checked == [sorted(SERVED), [name]]
+    assert snapshot.verify(home, out) == []
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert manifest["excluded"] == [] and manifest["copy_last"] == [name]
+    assert {row["path"] for row in manifest["stores"]} == {*SERVED, name}
+    with closing(sqlite3.connect(out / "stores" / name)) as db:
+        assert db.execute("SELECT total FROM summary").fetchall() == [(2,)]
+    replace_summary(home, 3)
+    with pytest.raises(ValueError, match="Store replaced"):
+        snapshot.verify(home, out)
+
+
+def test_copy_last_binds_identity_before_opening_the_database(tmp_path, monkeypatch):
+    home, out = make_home(tmp_path), tmp_path / "backup"
+    name = "insights/summary.db"
+    replace_summary(home, 1)
+    copy = snapshot.copy_store
+
+    def rotate(source, target, seconds):
+        if source == home / name:
+            replace_summary(home, 2)
+        copy(source, target, seconds)
+
+    monkeypatch.setattr(snapshot, "copy_store", rotate)
+    with pytest.raises(ValueError, match="Store replaced"):
+        snapshot.snapshot(home, out, None, copy_last=[name])
+    assert not (out / "manifest.json").exists()
+
+
+def test_verify_accepts_older_manifests_but_refuses_uncovered_copy_last(tmp_path):
+    home, out = make_home(tmp_path), tmp_path / "backup"
+    snapshot.snapshot(home, out, None, exclude=["state.db"])
+    manifest = out / "manifest.json"
+    data = json.loads(manifest.read_text())
+    data.pop("copy_last", None)
+    manifest.write_text(json.dumps(data))
+    assert snapshot.verify(home, out) == []
+    for invalid in (["state.db"], ["absent.db"], [None], "cron/executions.db"):
+        manifest.write_text(json.dumps(dict(data, copy_last=invalid)))
+        with pytest.raises(ValueError, match="Invalid inventory"):
+            snapshot.verify(home, out)
+
+
+@pytest.mark.parametrize("copy_last", [(), ("insights/summary.db",)])
+def test_replacement_after_its_own_copy_blocks_publication(tmp_path, monkeypatch, copy_last):
+    home, out = make_home(tmp_path), tmp_path / "backup"
+    name = "insights/summary.db"
+    replace_summary(home, 1)
+    rehearse = snapshot.rehearse
+
+    def rotate(root, records):
+        rehearse(root, records)
+        if any(row["path"] == name for row in records):
+            replace_summary(home, 2)
+
+    monkeypatch.setattr(snapshot, "rehearse", rotate)
+    with pytest.raises(ValueError, match="Store replaced"):
+        snapshot.snapshot(home, out, None, copy_last=copy_last)
+    assert not (out / "manifest.json").exists()
+
+
+def test_copy_last_must_be_an_included_store(tmp_path):
+    home, out = make_home(tmp_path), tmp_path / "backup"
+    for name in ("state.db", "unknown.db", "../state.db"):
+        with pytest.raises(ValueError, match="copy last"):
+            snapshot.snapshot(home, out, None, exclude=["state.db"], copy_last=[name])
+        assert not out.exists()
+    for args in ([str(home), "--inventory"], [str(home), str(out), "--verify"]):
+        with pytest.raises(SystemExit) as error:
+            snapshot.main([*args, "--copy-last", "state.db"])
+        assert error.value.code == 2
+
+
 def test_invalid_manifest_and_explicit_extra_store(tmp_path):
     home = make_home(tmp_path)
     out = tmp_path / "backup"
