@@ -102,7 +102,10 @@ below. A merged commit can still be absent from the running service.
    If the updater refused a busy gateway, check the old process and any pending
    recovery before retrying. Preserve any automatic stash until local changes
    have been accounted for.
-2. Follow the [gateway acceptance procedure](scripts/gateway-diagnostics/README.md)
+2. Verify [SQLite recovery coverage](scripts/recovery/README.md) across the
+   affected profiles. Copy frequently replaced summaries last and verify the
+   entire inventory before activation. Follow the
+   [gateway acceptance procedure](scripts/gateway-diagnostics/README.md)
    to capture a private baseline before updating and verify the target afterward.
    For a manual check, match the live control socket's `identify` and `status`
    PID and start time to the supervised process. Check `code_sha` against the

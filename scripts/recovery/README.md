@@ -7,10 +7,13 @@ host. Choose a private, trusted destination outside the live home, preferably on
 storage.
 
 ```sh
-umask 077
-python3 scripts/recovery/sqlite_snapshot.py "$HERMES_HOME" --inventory
-python3 scripts/recovery/sqlite_snapshot.py "$HERMES_HOME" "$recovery_dir/before" --all
-python3 scripts/recovery/sqlite_snapshot.py "$HERMES_HOME" "$recovery_dir/before" --verify
+(
+  set -eu
+  umask 077
+  python3 scripts/recovery/sqlite_snapshot.py "$HERMES_HOME" --inventory
+  python3 scripts/recovery/sqlite_snapshot.py "$HERMES_HOME" "$recovery_dir/before" --all
+  python3 scripts/recovery/sqlite_snapshot.py "$HERMES_HOME" "$recovery_dir/before" --verify
+)
 ```
 
 Commands exit zero on success, 1 on operational errors and 2 on argument errors.
@@ -49,6 +52,30 @@ The run stops instead of shrinking coverage:
 Allow extra room for concurrent writes and monitor available space. A WAL reader pins
 committed pages during the copy. Each database has a separate read point. Coordinated
 cross-store recovery requires a quiescent window.
+
+### Databases replaced by a scheduled refresh
+
+An Insights refresh can replace `insights/summary.db` while the tool rehearses
+larger databases. If the inventory includes this generated store, use the
+following snapshot command in place of the ordinary `--all` command above.
+
+```sh
+python3 scripts/recovery/sqlite_snapshot.py "$HERMES_HOME" "$recovery_dir/before" \
+  --all --copy-last insights/summary.db
+```
+
+Repeat `--copy-last STORE` for each such store. Each must be discovered and
+included. The tool copies and rehearses the other stores first, then records
+the current identities of the named stores, copies them and rehearses those
+copies. It records the selection in the manifest's `copy_last` field. All
+stores still undergo the final coverage and identity checks.
+
+Run the normal `--verify` immediately. A replacement after a store's own copy
+still invalidates its coverage, even if the new database has the same name and
+size. Use a fresh destination and a window that allows verification to finish
+before the next refresh. Keep the original directory for diagnosis.
+
+### Manifest and integrity checks
 
 The tool copies each snapshot to scratch, verifies SHA-256 and runs an uncapped SQLite
 `quick_check` on that separate copy. It repeats the coverage check before publishing `manifest.json` (schema 2):

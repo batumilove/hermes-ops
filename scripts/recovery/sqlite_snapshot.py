@@ -197,7 +197,28 @@ def sync_directory(path):
         os.close(fd)
 
 
-def snapshot(home, destination, names, seconds=900, *, exclude=(), oversized=DEFAULT_OVERSIZED):
+def _copy_and_rehearse(home, root, names, seconds, directories):
+    records = []
+    for name in names:
+        source = member(home, name)
+        if not is_store(source):
+            raise ValueError(f"Invalid SQLite source: {name}")
+        target = root / "stores" / name
+        started = time.time()
+        copy_store(source, target, seconds)
+        for directory in target.parents:
+            if directory in directories:
+                break
+            directories.add(directory)
+        records.append(dict(path=name, bytes=target.stat().st_size, sha256=digest(target),
+                            started=started, finished=time.time()))
+        print(f"Copied {name} ({target.stat().st_size} bytes)", flush=True)
+    if records:
+        rehearse(root, records)
+    return records
+
+
+def snapshot(home, destination, names, seconds=900, *, exclude=(), oversized=DEFAULT_OVERSIZED, copy_last=()):
     """Copy ``names`` (every discovered store when ``None``) into a new ``destination``.
 
     Coverage is checked before anything is created, so a refused run leaves no directory."""
@@ -211,37 +232,33 @@ def snapshot(home, destination, names, seconds=900, *, exclude=(), oversized=DEF
     known = [record["path"] for record in found]
     selected = [str(Path(name)) for name in (known if names is None else names) if str(Path(name)) not in exclude]
     require_coverage(known, selected, exclude)
+    late = {str(Path(name)) for name in copy_last}
+    if not late.issubset(selected) or not late.issubset(known):
+        raise ValueError("Stores to copy last must be discovered and included")
     paths = [member(home, name) for name in selected]
     for path in paths:
         if not is_store(path):
             raise ValueError(f"Invalid SQLite source: {path}")
     if not paths or len(set(paths)) != len(paths):
         raise ValueError("Specify distinct source stores")
-    identities = {name: identity(member(home, name)) for name in set(selected).union(exclude)}
+    early = [name for name in selected if name not in late]
+    identities = {name: identity(member(home, name)) for name in set(early).union(exclude)}
     sizes = [estimated_bytes(p) for p in paths]
     if shutil.disk_usage(root.parent).free < sum(sizes) + max(sizes) + (64 << 20):
         raise OSError("Insufficient space for snapshots and isolated restore")
     root.mkdir(mode=0o700)
     directories = {root, root.parent}
-    records = []
-    for source in paths:
-        name = str(source.relative_to(home))
-        target = root / "stores" / name
-        started = time.time()
-        copy_store(source, target, seconds)
-        for directory in target.parents:
-            if directory in directories:
-                break
-            directories.add(directory)
-        records.append(dict(path=name, bytes=target.stat().st_size, sha256=digest(target),
-                            started=started, finished=time.time()))
-        print(f"Copied {name} ({target.stat().st_size} bytes)", flush=True)
-    rehearse(root, records)
+    records = _copy_and_rehearse(home, root, early, seconds, directories)
+    # Generated summaries can rotate during a long rehearsal. Bind their identities
+    # before copying their current bytes, never after accepting an earlier copy.
+    identities.update({name: identity(member(home, name)) for name in late})
+    records.extend(_copy_and_rehearse(home, root, sorted(late), seconds, directories))
     check_current(home, selected, exclude, identities)
     pending = root / "manifest.partial"
     with pending.open("x") as stream:
         json.dump(dict(schema=2, verified=time.time(), oversized=oversized, inventory=known,
-                       excluded=sorted(exclude), identities=identities, stores=records), stream, indent=2)
+                       excluded=sorted(exclude), copy_last=sorted(late), identities=identities, stores=records),
+                  stream, indent=2)
         stream.flush()
         os.fsync(stream.fileno())
     # Persist the entire store hierarchy before exposing the manifest.
@@ -271,8 +288,11 @@ def verify(home, destination, *, integrity_only=False):
     excluded = manifest.get("excluded", [])
     if manifest["schema"] == 2:
         inventory = manifest.get("inventory")
+        late = manifest.get("copy_last", [])
         if (not isinstance(inventory, list) or not isinstance(excluded, list)
-                or not all(isinstance(p, str) for p in inventory + excluded)
+                or not isinstance(late, list)
+                or not all(isinstance(p, str) for p in inventory + excluded + late)
+                or not set(late).issubset(recorded) or not set(late).issubset(inventory)
                 or set(recorded).intersection(excluded)):
             raise ValueError("Invalid inventory")
         require_coverage(inventory, recorded, excluded)
@@ -297,6 +317,8 @@ def main(argv=None):
     parser.add_argument("--all", action="store_true", help="snapshot every discovered store")
     parser.add_argument("--exclude", action="append", default=[], metavar="STORE",
                         help="discovered store covered by another backup; recorded in the manifest")
+    parser.add_argument("--copy-last", action="append", default=[], metavar="STORE",
+                        help="copy and rehearse this generated store after the other stores")
     parser.add_argument("--oversized", type=int, default=DEFAULT_OVERSIZED, metavar="BYTES",
                         help="size from which the inventory flags a store as oversized (default: %(default)s)")
     parser.add_argument("--inventory", action="store_true", help="list the discovered stores and exit")
@@ -309,6 +331,8 @@ def main(argv=None):
     try:
         if args.integrity_only and not args.verify:
             parser.error("--integrity-only requires --verify")
+        if args.copy_last and (args.inventory or args.verify):
+            parser.error("--copy-last applies only to a new snapshot")
         if args.inventory:
             if args.destination or args.stores or args.verify or args.all or args.exclude:
                 parser.error("--inventory takes only a home")
@@ -333,7 +357,7 @@ def main(argv=None):
             if not args.destination or args.verify or args.json or bool(args.stores) == args.all:
                 parser.error("snapshot needs a destination and either store paths or --all")
             snapshot(args.home, args.destination, None if args.all else args.stores,
-                     exclude=args.exclude, oversized=args.oversized)
+                     exclude=args.exclude, oversized=args.oversized, copy_last=args.copy_last)
     except (ValueError, OSError, sqlite3.Error, KeyError, TypeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
