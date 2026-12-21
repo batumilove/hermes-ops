@@ -1,0 +1,135 @@
+"""Test against temporary Git directories and a harmless watchdog only."""
+
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+import pytest
+
+GUARD = Path(__file__).resolve().parents[2] / "scripts/gateway-autoheal/autoheal_guard.py"
+
+
+@pytest.fixture
+def fixture(tmp_path):
+    work = tmp_path.resolve()
+    home = work / "test profile"
+    home.mkdir()
+    source = work / "source"
+    subprocess.run(["git", "init", "-q", str(source)], check=True)
+    # Mimic a linked checkout without needing a commit, hooks or a real remote.
+    linked = work / "worktree"
+    linked.mkdir()
+    gitdir = source / ".git/worktrees/example"
+    gitdir.mkdir(parents=True)
+    (linked / ".git").write_text(f"gitdir: {gitdir}\n")
+    (gitdir / "commondir").write_text("../..\n")
+    (gitdir / "gitdir").write_text(f"{linked}/.git\n")
+    (gitdir / "HEAD").write_text("ref: refs/heads/example\n")
+    profile = hashlib.sha256(os.fsencode(home)).hexdigest()[:16]
+    locks = [
+        source / ".git/hermes-update.lock",
+        home / ".lifecycle_transaction_lease.lock",
+        home / f"hermes-gateway-drain-owner-{profile}.lock",
+    ]
+    for lock in locks:
+        lock.touch(mode=0o600)
+    watchdog = work / "tick"
+    watchdog.write_text("printf 'tick\\n' >> ran\nexit 17\n")
+    watchdog.chmod(0o700)
+
+    def run(script=None, *, expected=None):
+        if script is not None:
+            watchdog.write_text(script)
+        digest = expected or hashlib.sha256(watchdog.read_bytes()).hexdigest()
+        args = [sys.executable, "-IB", str(GUARD), "--home", str(home),
+                "--source", str(linked), "--watchdog", str(watchdog), "--sha256", digest]
+        return subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=10,
+                              env={"PATH": "/usr/bin:/bin", "HOME": str(home),
+                                   "GIT_DIR": str(work / "unrelated")})
+    return work, home, locks, watchdog, run
+
+
+@pytest.mark.parametrize("index", range(3))
+def test_defers_then_runs_once_and_propagates_status(fixture, index):
+    work, _, locks, _, run = fixture
+    with locks[index].open() as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = run()
+        assert result.returncode == 0 and "deferred" in result.stdout and not result.stderr
+        assert not (work / "ran").exists()
+    assert run().returncode == 17
+    assert (work / "ran").read_text() == "tick\n"
+
+
+@pytest.mark.parametrize("name", [".lifecycle_transaction_lease.json",
+                                 ".hermes-update-in-progress", ".drain_request.json"])
+def test_orphaned_record_is_reported_and_preserved(fixture, name):
+    work, home, _, _, run = fixture
+    record = home / name
+    record.write_text("private contents")
+    result = run()
+    assert result.returncode == 1 and "ALERT" in result.stderr
+    assert "private contents" not in result.stderr
+    assert record.read_text() == "private contents" and not (work / "ran").exists()
+
+
+@pytest.mark.parametrize("index", range(3))
+def test_missing_or_symlink_lock_is_never_created_or_followed(fixture, index):
+    work, _, locks, _, run = fixture
+    path = locks[index]
+    path.unlink()
+    assert run().returncode == 1 and not path.exists()
+    path.symlink_to(locks[index - 1])
+    assert run().returncode == 1
+    assert not (work / "ran").exists()
+
+
+def test_untrusted_watchdog_mode(fixture):
+    work, _, _, watchdog, run = fixture
+    watchdog.chmod(0o722)
+    assert run().returncode == 1
+    assert not (work / "ran").exists()
+
+
+def test_verified_bytes_are_required_even_when_the_mode_is_correct(fixture):
+    work, _, _, watchdog, run = fixture
+    reviewed = hashlib.sha256(watchdog.read_bytes()).hexdigest()
+    result = run("touch ran\n", expected=reviewed)
+    assert result.returncode == 1 and "digest" in result.stderr
+    assert not (work / "ran").exists()
+
+
+def test_concurrent_shared_checkout_reader_does_not_disable_recovery(fixture):
+    work, _, locks, _, run = fixture
+    with locks[0].open() as handle:
+        fcntl.flock(handle, fcntl.LOCK_SH)
+        assert run().returncode == 17
+    assert (work / "ran").read_text() == "tick\n"
+
+
+def test_quiet_healthy_tick(fixture):
+    _, _, _, _, run = fixture
+    result = run("exit 0\n")
+    assert result.returncode == 0 and result.stdout == result.stderr == ""
+
+
+def test_locks_held_during_child_and_released_on_exit(fixture):
+    work, _, locks, _, run = fixture
+    probe = work / "probe.py"
+    probe.write_text(
+        "import fcntl, sys\n"
+        "for path in sys.argv[1:]:\n"
+        "    with open(path) as handle:\n"
+        "        try: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "        except BlockingIOError: continue\n"
+        "        raise SystemExit(3)\n"
+    )
+    result = run("exec " + shlex.join([sys.executable, "-IB", str(probe), *map(str, locks)]))
+    assert result.returncode == 0, result.stderr
+    for path in locks:
+        with path.open() as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)

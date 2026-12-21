@@ -2,6 +2,7 @@
 
 Fork-owned operational tooling for Hermes deployments:
 
+- [gateway watchdog coordination](scripts/gateway-autoheal/README.md) during updates and drains
 - [detached regression suites](scripts/regression/README.md) with private logs and durable exit receipts
 - external [Honcho Ops CLI plugin](plugins/honcho-ops/README.md) and cron-consumer migration
 - digest-pinned Compose deploy and automatic rollback
