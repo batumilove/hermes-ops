@@ -27,7 +27,12 @@ class InvalidBinding(Exception):
 
 
 def open_owned(stack: ExitStack, path: Path) -> int:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError as exc:
+        raise InvalidBinding(f"{path.name} missing") from exc
+    except OSError as exc:
+        raise InvalidBinding(f"{path.name} open failed, errno {exc.errno}") from exc
     stack.callback(os.close, fd)
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
@@ -38,12 +43,24 @@ def open_owned(stack: ExitStack, path: Path) -> int:
 def checkout_lock(root: Path) -> Path:
     # An installed worktree and the other worktrees of that repository all
     # coordinate via the common Git directory, never <worktree>/.git/.
-    common = subprocess.check_output(
-        ["/usr/bin/git", "-C", str(root), "rev-parse", "--path-format=absolute",
-         "--show-toplevel", "--git-common-dir"],
-        env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"},
-        timeout=5, text=True, stderr=subprocess.DEVNULL,
-    ).splitlines()
+    try:
+        output = subprocess.check_output(
+            ["/usr/bin/git", "-C", str(root), "rev-parse", "--path-format=absolute",
+             "--show-toplevel", "--git-common-dir"],
+            env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
+                 "GIT_CONFIG_GLOBAL": "/dev/null", "LC_ALL": "C"},
+            timeout=5, stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as exc:
+        # Stderr may contain private paths or arbitrary config values.
+        reasons = (b"not a git repository", b"bad config line",
+                   b"detected dubious ownership", b"invalid gitfile format")
+        detail = next((s.decode() for s in reasons if s in exc.stderr),
+                      f"exit {exc.returncode}")
+        raise InvalidBinding(f"git rev-parse failed ({detail})") from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise InvalidBinding(f"git rev-parse failed ({type(exc).__name__})") from exc
+    common = os.fsdecode(output).splitlines()
     if len(common) != 2 or Path(common[0]) != root or not Path(common[1]).is_absolute():
         raise InvalidBinding("checkout")
     return Path(common[1]) / "hermes-update.lock"

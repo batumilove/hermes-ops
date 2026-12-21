@@ -82,9 +82,40 @@ def test_missing_or_symlink_lock_is_never_created_or_followed(fixture, index):
     work, _, locks, _, run = fixture
     path = locks[index]
     path.unlink()
-    assert run().returncode == 1 and not path.exists()
+    missing = run()
+    assert missing.returncode == 1 and not path.exists()
+    assert f"{path.name} missing" in missing.stderr and str(work) not in missing.stderr
     path.symlink_to(locks[index - 1])
-    assert run().returncode == 1
+    unsafe = run()
+    assert unsafe.returncode == 1 and path.name in unsafe.stderr
+    assert not (work / "ran").exists()
+
+
+def test_checkout_error_identifies_git_without_leaking_private_paths(fixture):
+    work, _, _, _, run = fixture
+    (work / "worktree/.git").write_text("gitdir: /private/path-that-does-not-exist\n")
+    result = run()
+    assert result.returncode == 1
+    assert "git rev-parse" in result.stderr and "not a git repository" in result.stderr
+    assert "/private/" not in result.stderr and str(work) not in result.stderr
+    assert not (work / "ran").exists()
+
+
+def test_unexpected_git_errors_do_not_leak_repository_data(fixture):
+    work, _, _, _, run = fixture
+    (work / "source/.git/config").write_text("[invalid private details\n")
+    result = run()
+    assert result.returncode == 1 and "git rev-parse" in result.stderr
+    assert "private details" not in result.stderr and str(work) not in result.stderr
+    assert not (work / "ran").exists()
+
+
+@pytest.mark.parametrize("index", range(3))
+def test_lock_with_additional_link_blocks_tick(fixture, index):
+    work, _, locks, _, run = fixture
+    os.link(locks[index], work / "extra")
+    result = run()
+    assert result.returncode == 1 and locks[index].name in result.stderr
     assert not (work / "ran").exists()
 
 
