@@ -12,6 +12,7 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -105,15 +106,20 @@ def tick(home: Path, source: Path, watchdog: Path, sha256: str) -> int:
             raise InvalidBinding("watchdog digest")
         if any(not os.path.samestat(os.fstat(fd), path.lstat()) for fd, path in held):
             raise InvalidBinding("lock changed")
-        # Feed the verified bytes directly. Keep the locks until the original
-        # synchronous tick finishes. The child cannot release our descriptors.
-        return subprocess.run(
-            ["/bin/bash", "-s"], input=script, check=False,
-            env={key: value for key, value in os.environ.items() if key in (
-                "HOME", "USER", "LANG", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
-                "GATEWAY_AUTOHEAL_STALE_SECS",
-            )} | {"PATH": "/usr/bin:/bin"},
-        ).returncode
+        # Preload the verified script so killing the guard cannot truncate a
+        # pipe mid-command. Bash inherits the same open file descriptions,
+        # keeping every flock even if only the guard receives SIGTERM/SIGKILL.
+        with tempfile.TemporaryFile() as commands:
+            commands.write(script)
+            commands.seek(0)
+            return subprocess.run(
+                ["/bin/bash", "-s"], stdin=commands, check=False,
+                pass_fds=tuple(lock_fd for lock_fd, _ in held),
+                env={key: value for key, value in os.environ.items() if key in (
+                    "HOME", "USER", "LANG", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+                    "GATEWAY_AUTOHEAL_STALE_SECS",
+                )} | {"PATH": "/usr/bin:/bin"},
+            ).returncode
 
 
 def main() -> int:

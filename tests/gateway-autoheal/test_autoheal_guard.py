@@ -5,7 +5,9 @@ import hashlib
 import os
 from pathlib import Path
 import runpy
+import select
 import shlex
+import signal
 import subprocess
 import sys
 
@@ -42,15 +44,18 @@ def fixture(tmp_path):
     watchdog.write_text("printf 'tick\\n' >> ran\nexit 17\n")
     watchdog.chmod(0o700)
 
-    def run(script=None, *, expected=None):
+    def run(script=None, *, expected=None, background=False):
         if script is not None:
             watchdog.write_text(script)
         digest = expected or hashlib.sha256(watchdog.read_bytes()).hexdigest()
         args = [sys.executable, "-IB", str(GUARD), "--home", str(home),
                 "--source", str(linked), "--watchdog", str(watchdog), "--sha256", digest]
-        return subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=10,
-                              env={"PATH": "/usr/bin:/bin", "HOME": str(home),
-                                   "GIT_DIR": str(work / "unrelated")})
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home),
+               "GIT_DIR": str(work / "unrelated")}
+        if background:
+            return subprocess.Popen(args, cwd=work, env=env, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=10, env=env)
     return work, home, locks, watchdog, run
 
 
@@ -166,6 +171,33 @@ def test_quiet_healthy_tick(fixture):
     _, _, _, _, run = fixture
     result = run("exit 0\n")
     assert result.returncode == 0 and result.stdout == result.stderr == ""
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGKILL])
+def test_surviving_watchdog_keeps_all_locks_after_guard_exit(fixture, sig):
+    work, _, locks, _, run = fixture
+    fifo = work / "release"
+    os.mkfifo(fifo, 0o600)
+    script = """echo ready
+IFS= read -r -t 8 reply < release || exit 2
+echo "tick $reply"
+"""
+    with open(fifo, "r+b", buffering=0) as release, run(script, background=True) as guard:
+        try:
+            assert select.select([guard.stdout], [], [], 5)[0]
+            assert guard.stdout.readline() == "ready\n"
+            guard.send_signal(sig)
+            assert guard.wait(timeout=3) == -sig
+            for path in locks:
+                with path.open() as contender, pytest.raises(BlockingIOError):
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            release.write(b"finished\n")
+            stdout, stderr = guard.communicate(timeout=10)
+    assert (stdout, stderr) == ("tick finished\n", "")
+    for path in locks:
+        with path.open() as contender:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_locks_held_during_child_and_released_on_exit(fixture):
