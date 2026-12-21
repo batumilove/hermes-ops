@@ -36,7 +36,10 @@ set -eu
 private_dir=$(umask 077 && mktemp -d)
 baseline=$private_dir/gateway.json
 feed=$(git ls-remote --exit-code origin refs/heads/main)
-expected_commit=${feed%%[[:space:]]*}
+expected_commit=$(printf '%s\n' "$feed" | awk '
+  $2 == "refs/heads/main" { sha = $1; matches++ }
+  END { if (matches != 1) exit 1; print sha }
+')
 test "$expected_commit" = "${approved_sha:?set the approved deployment SHA}"
 PYTHONPATH="$PWD" "$gateway_python" -B "$ops/scripts/gateway-diagnostics/update_acceptance.py" "$baseline" --capture
 ```
