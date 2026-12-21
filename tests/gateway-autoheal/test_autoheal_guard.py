@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
+import runpy
 import shlex
 import subprocess
 import sys
@@ -96,9 +97,28 @@ def test_checkout_error_identifies_git_without_leaking_private_paths(fixture):
     (work / "worktree/.git").write_text("gitdir: /private/path-that-does-not-exist\n")
     result = run()
     assert result.returncode == 1
-    assert "git rev-parse" in result.stderr and "not a git repository" in result.stderr
+    # Git versions differ in how they describe a missing gitdir. An unknown
+    # diagnostic must use the sanitized exit code, never the original text.
+    assert any(f"git rev-parse failed ({reason})" in result.stderr
+               for reason in ("not a git repository", "exit 128"))
     assert "/private/" not in result.stderr and str(work) not in result.stderr
     assert not (work / "ran").exists()
+
+
+@pytest.mark.parametrize(("diagnostic", "reason"), [
+    (b"fatal: not a git repository: /private/checkout", "not a git repository"),
+    (b"fatal: unexpected error with /private/checkout", "exit 128"),
+])
+def test_git_diagnostics_only_expose_approved_reasons(monkeypatch, tmp_path, diagnostic, reason):
+    guard = runpy.run_path(str(GUARD))
+
+    def fail(command, **kwargs):
+        raise subprocess.CalledProcessError(128, command, stderr=diagnostic)
+
+    monkeypatch.setattr(subprocess, "check_output", fail)
+    with pytest.raises(guard["InvalidBinding"]) as error:
+        guard["checkout_lock"](tmp_path)
+    assert str(error.value) == f"git rev-parse failed ({reason})"
 
 
 def test_unexpected_git_errors_do_not_leak_repository_data(fixture):
