@@ -35,6 +35,19 @@ services:
     network_mode: host
     volumes:
       - ~/.hermes:/opt/data
+      # Blood CLI suite for coding agents (bgrep/bfd/bjq/bdu/bawk/blood-tools, installed by
+      # infra-ops scripts/install_blood_cli_tools.sh on the deploying user). /opt/hermes/bin is
+      # earliest on the image PATH (see docker/hermes-exec-shim.sh), so no PATH override is needed.
+      # rg/fd are the blood-tools shims; they find bgrep/bfd on PATH and fall back on usage errors.
+      # Verify after deploy: docker exec hermes sh -c 'command -v rg && rg --version'
+      - ~/.local/share/blood-tools/bgrep:/opt/hermes/bin/bgrep:ro
+      - ~/.local/share/blood-tools/bfd:/opt/hermes/bin/bfd:ro
+      - ~/.local/share/blood-tools/bjq:/opt/hermes/bin/bjq:ro
+      - ~/.local/share/blood-tools/bdu:/opt/hermes/bin/bdu:ro
+      - ~/.local/share/blood-tools/bawk:/opt/hermes/bin/bawk:ro
+      - ~/.local/share/blood-tools/blood-tools:/opt/hermes/bin/blood-tools:ro
+      - ~/.blood/shims/rg:/opt/hermes/bin/rg:ro
+      - ~/.blood/shims/fd:/opt/hermes/bin/fd:ro
     environment:
       - HERMES_UID=${HERMES_UID:-10000}
       - HERMES_GID=${HERMES_GID:-10000}
